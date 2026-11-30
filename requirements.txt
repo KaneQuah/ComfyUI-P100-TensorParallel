@@ -1,0 +1,2 @@
+# Everything else (torch, numpy, safetensors) comes with ComfyUI.
+gguf>=0.13.0   # LTXAVTensorParallel reads the Q8_0 GGUF directly (ComfyUI-GGUF needs it too)

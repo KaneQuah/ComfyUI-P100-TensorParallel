@@ -1,0 +1,40 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+
+# Built kernel (kernels/build.sh makes it)
+*.cubin
+*.ptx
+*.so
+
+# Model weights, latents and tensors never belong in the repo
+*.safetensors
+*.gguf
+*.ckpt
+*.pt
+*.pth
+*.bin
+
+# Outputs, caches, logs
+tests/.cache/
+output/
+outputs/
+*.mp4
+*.webm
+*.png
+*.jpg
+*.log
+*.jsonl
+
+# Runtime switch file of tools/ltx_fp16_hook.py
+tools/ltx_fp16_mode
+
+# Editors / OS
+.vscode/
+.idea/
+.DS_Store
+*.swp
+*~

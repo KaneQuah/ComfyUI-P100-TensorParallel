@@ -1,0 +1,177 @@
+# Measurements
+
+## Setup
+
+- **Cards:** 4× Tesla P100 PCIe 16 GB (sm_60), power-capped at 150 W each, behind one PCIe switch.
+  - P2P: exact on all 12 pairs; 6.57 GB/s per link, 24.8 GB/s with all four sending at once.
+  - Host→GPU: 3.3 GB/s (the host link is PCIe 3.0 x4).
+- **Host:** 62 GB RAM.
+- **Software:**
+  - ComfyUI `0df64eb` (2026-10-09)
+  - torch 2.14.0+cu126, with NCCL 2.29.3 bundled
+  - Python 3.12
+  - ComfyUI-GGUF `6ea2651`
+  - ComfyUI-MultiGPU `37a73fe`
+- **Clips:** each benchmark is one image-to-video clip from a fixed first-frame image, prompt and seed (42), run
+  through the graphs in [../examples](../examples). Clip times are wall-clock end to end: text encode, model load,
+  sampling and decode.
+- **Comparing clips:** every variant was compared with the reference clip by PSNR over all frames. Where a change
+  should not alter the output, the decoded frames were checked for identity.
+
+## LTX-2.5 (distilled Q8_0 GGUF, 704×1280, 121 frames)
+
+The graph has two stages:
+- **Stage 1:** 352×640, 8 steps, 3520 video tokens.
+- **Stage 2:** ×2 latent upscale, then 3 steps at 704×1280, 14080 video tokens.
+
+The VAE is fp32, with tiles 384/64 px and 128/16 frames.
+
+| Configuration | Clip |
+|---|---|
+| One card computing, 16F linears, stock attention, bf16 VAE | 1044 s |
+| + 16F GEMM attention, fp32 VAE, longer VAE tiles | 580 s |
+| **Tensor parallel over 4 cards + multi-GPU decode** | 298 s (285 s with `check_blocks` off) |
+| + `skip_blocks` | 258.6 s |
+| + row-softmax kernel | **255.3 s** |
+
+- **Per step:**
+  - Stage 2: 55.5 → ~23 s.
+  - Stage 1: 14 → ~6 s. At 3520 tokens, launch overhead is ~31% of a stage-1 block.
+- **Decode:** 237 → 66 s, with 2 tiles per card. It is bit-identical to the one-card decode, and standalone it runs
+  239.4 → 65.1 s (3.68×).
+- **Shards:** 4.59 GiB per card.
+  - In the clip they build in 18.2 s: 6.2 s unloading other models from the cards, then 12.0 s reading.
+  - Standalone with warm page cache: 6.1 s, at the host-link limit. Pinned staging buys nothing.
+- **Loader:** with `skip_blocks`, 21.4 → 2.5 s; the sampler's model is 3.59 GiB instead of 22.1. All 121 decoded
+  frames are identical with and without it.
+- **Accuracy:** `check_blocks 0,47` compares each against ComfyUI's block run all-fp32 (max|diff| / max|ref|).
+  - Video: TP 0.008–0.017, the one-card 16F path 0.017–0.057.
+  - Audio: ~3e-4 for both.
+- **Clip vs the one-card clip:** PSNR 25.2 dB, the same take. For scale, the one-card clip against its own
+  bf16-VAE / stock-attention variant is 26.4 dB.
+- **Determinism:** a rerun gave a byte-identical mp4.
+- **Where a stage-2 block's 469 ms goes:**
+
+  | Part | Time |
+  |---|---|
+  | linears (12–15 TFLOPS) | 145 ms |
+  | attention | 111 ms |
+  | all-reduces (NCCL at ~85% of the P2P link rate) | 122 ms |
+  | audio parts, norms and Python | 90 ms |
+
+## MiniMax H3 (fp8_scaled DiT + 4-step turbo LoRA, 768×1344, 124 frames, 4 steps res_multistep)
+
+- **Tokens:** ~38400 per step.
+- **Text encoder:** Qwen3-VL 32B, split over two cards.
+- **VAE:** fp16.
+
+| Configuration | Per step | Clip |
+|---|---|---|
+| Stock, one card (fp32 cast, as Pascal has no bf16) | — | out of memory in the MLP |
+| Stock with whole-model fp16 | — | fits, decodes black (stream overflow) |
+| `MiniMaxH3P100Precision`: fp32 stream, SDPA fp16 attention, chunked MLP | 745 s | 3591 s |
+| + 16F GEMM attention + 16F qkv/fc1 | 471 s | 2310 s |
+| **Tensor parallel over 4 cards** | **138 s** | 1012 s |
+| + multi-GPU decode (348 → 104 s) | | 765 s |
+| + `skip_blocks` | | 723.5 s |
+| + row-softmax kernel | | **665.6 s** |
+
+- **Same take:**
+  - TP vs the one-card fast clip: PSNR 25.4 dB.
+  - TP fp32 mode vs H3's own `DiTBlock`: 2e-6 relative error. The fast mode is within 8e-5 of the one-card fast path
+    (`tests/gpu_test_h3_tp.py`).
+  - `skip_blocks`, the multi-GPU decode and the softmax kernel each left all 124 decoded frames identical.
+- **Decode:** standalone 350.6 → 101.9 s (3.44×), bit-identical.
+  - 7 temporal chunks over 4 cards is two rounds, so ~100 s is this split's floor.
+  - 5.1 GiB peak per extra card.
+- **Shards:** 5.21 GiB per card.
+  - In the clip they build in 19.6 s: 7.1 s unloading, then 12.5 s reading.
+  - Standalone: 7.5 s.
+- **Loader:** with `skip_blocks`, 40.8 → 2.6 s; the sampler's model is 2.98 GiB instead of 21.1.
+- **Host RAM:** with `skip_blocks`, never below 44.6 GB available while sampling and decoding. Without it, 8 GB were
+  available.
+- **Where a block's 2.69 s goes** (before the softmax kernel; per card):
+
+  | Part | Time |
+  |---|---|
+  | attention core (8.1 TFLOPS; the 16F GEMM ceiling on this card is 15.0) | 1.31 s |
+  | two fp32 all-reduces | 0.43 s |
+  | qkv/fc1 in 16F (~14 TFLOPS) | 0.37 s |
+  | out_proj/fc2 in fp32 (at the fp32 ceiling) | 0.31 s |
+  | the rest | 0.26 s |
+
+  - **Row-softmax kernel:** the softmax on 8192 rows × 38400 keys went 5.74 → 2.97 ms (424 GB/s).
+  - The TP attention went 1390 → 1156 ms per block, bit-identical.
+
+## Raylight on the same cards
+
+[Raylight](https://github.com/komikndr/raylight) v1.12.1 (`cd80cec`, Apache-2.0) is the closest prior art. It splits
+the tokens over the cards with xDiT's Ulysses sequence parallel (USP) and shards the weights with FSDP2, on Ray
+workers. It supports LTX-2.5 and MiniMax H3, and decodes H3's temporal VAE chunks in parallel. It also has an
+"fp16 attention/MLP + fp32 residual" option for H3, the same idea as `MiniMaxH3P100Precision`.
+
+- **Inputs:** H3 with identical inputs to the clip above. The host-side text encoder and first-frame VAE nodes were
+  the same; Raylight ran the DiT, sampler and decode.
+- **Raylight settings:**
+  - 4 GPUs, Ulysses 4, ring 1, FSDP on (no CPU offload).
+  - `TORCH_EFFICIENT` attention, `use_mmap`.
+  - `attention_fp16` + `mlp_fp16` + `fp32_residual`.
+  - `clear_vram_after_sampling` off.
+  - Decode with `RayVAEDecodeDistributed`.
+
+| | Raylight (USP + FSDP) | this repo (TP, `skip_blocks`) | this repo + softmax kernel |
+|---|---|---|---|
+| clip, end to end | 1048 s | 723.5 s | 665.6 s |
+| worker spawn + shard load | 44–61 s | 2.6 s loader + 19.6 s shards | |
+| sampling, 4 steps | 847 s (212 s/step) | ~552 s (138 s/step) | |
+| VAE decode, 4 cards | ~128 s (incl. 4 VAE loads) | 104 s | |
+| VRAM per card while sampling | 15.7 of 16 GB | | |
+| lowest available host RAM | 8.1 GB | 44.6 GB | |
+
+- **Quality: the same take.**
+  - PSNR of Raylight's clip vs ours: 27.7 dB.
+  - Both clips sit at 25.4 dB from the one-card clip.
+- **Speed:** Raylight's sampling is 1.53× slower per step, and the whole clip is 1.45× slower (1.58× against the
+  softmax-kernel build). Its distributed decode is about as fast as ours, since both decode H3's own temporal chunks,
+  one per card.
+- **Why it is slower** (inferred, not profiled). USP and TP do the same FLOPs per card, so the gap comes from
+  elsewhere:
+  - **Precision kernels:** Raylight's fp16 runs through SDPA and cuBLAS with fp32 accumulation, which is the fp32 rate
+    on sm_60. This repo runs attention, qkv and fc1 as `COMPUTE_16F` GEMMs.
+  - **Weight gathering:** FSDP all-gathers each block's fp8 weights on every forward, ~16 GB per card per step.
+  - **Redundant work:** every card dequantizes the whole block. Under TP, each card dequantizes only its quarter.
+  - **Stalls:** cards 1–3 dropped to ~45 W every 14–20 s while card 0 stayed at 150 W.
+- **LTX-2.5 was not compared.** Raylight's GGUF support runs in USP mode only, with the whole model on every card,
+  and the 23.6 GB Q8_0 does not fit a 16 GB P100. FSDP would need a non-GGUF checkpoint (~23 GB fp8), and Raylight
+  lists FSDP for LTX-2.5 as unverified.
+
+### Running Raylight 1.12.1 on ComfyUI 0df64eb
+
+Raylight targets a newer ComfyUI. These small local compatibility patches were needed; none of them changes its
+parallel scheme:
+
+1. **H3 image class:** guard `MiniMaxH3Image`, which does not exist in 0df64eb.
+2. **torchaudio:** import it lazily in `nodes_lt.py`.
+3. **H3 forward helpers:** backport the newer ComfyUI's USP H3 forward helpers (`SEG_TAG`, `_tag_runs`, `pdd_grid`,
+   `_time_embedding`).
+4. **fp8 dtype:** cast the dequantized fp8 weight to the activation dtype. The older ComfyUI multiplied fp32 weights
+   against fp16 activations.
+5. **VAE `noncausal`:** default the attribute to causal when it is missing.
+6. **VAE dtype in workers:** pass `--fp16-vae` to the Ray workers. They did not inherit it, so each built an fp32
+   VAE. This one looks worth reporting upstream.
+7. **Nested latent:** pass the video part of H3's nested (video, audio) latent to `RayVAEDecodeDistributed`.
+
+Host RAM trap: with `clear_vram_after_sampling` on, each worker moved ~5.4 GB of shards to host RAM. Each then loaded
+its own VAE, and Ray's memory monitor killed a worker at 95% of 62.5 GB.
+
+## Tried and dropped
+
+- **Overlapping H3's all-reduce with the next chunk's compute** on side streams: 2.70 → 2.60 s per block, ~4%. NCCL's
+  kernels compete with the GEMMs for SMs and memory bandwidth.
+- **Pinned host staging for the shard build:** no gain, because the host link is the limit either way.
+- **Keeping the shards in host RAM between clips:** the copy back is the same link-bound ~6–7 s, and H3 has no RAM to
+  spare for it.
+- **H3 at 3 steps instead of 4:** 589 s per clip, but the turbo LoRA is distilled for 4 steps and the picture breaks
+  up after ~1.5 s (PSNR 22.1 dB vs 4 steps). Kept at 4.
+- **Attention pass sizing** (query rows × heads per pass, per-head vs batched PV): every variant was bit-identical,
+  and the best saved ~3% of attention time. The softmax kernel was the real lever.
