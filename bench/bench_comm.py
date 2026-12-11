@@ -59,7 +59,7 @@ print(f"P2P correctness: {N * (N - 1) - bad}/{N * (N - 1)} pairs exact", flush=T
 nbytes = S * HID * 4
 bufs = [torch.randn(S, HID, device=d) for d in devs]
 outs = [torch.empty(S, HID, device=d) for d in devs]
-for i, j in ((0, 1), (0, 3), (2, 3)):
+for i, j in [(i, j) for i, j in ((0, 1), (1, 0), (0, 3), (2, 3)) if j < N]:
     t = timed(lambda: outs[j].copy_(bufs[i], non_blocking=True))
     print(f"P2P {i}->{j} {nbytes / 2**20:.0f} MiB: {t * 1e3:.1f} ms = {nbytes / t / 1e9:.2f} GB/s", flush=True)
 streams = [torch.cuda.Stream(d) for d in devs]

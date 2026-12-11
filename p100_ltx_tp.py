@@ -255,7 +255,7 @@ class NcclComm:
 # ---------------- the split block ----------------
 class LTXTensorParallel:
     def __init__(self, source, devices, spec, *, attention="gemm16", linear16="auto", reduce16=True, release="at_decode",
-                 blocks=None, keep_model=None, check_blocks=(), comm=None):
+                 blocks=None, keep_model=None, check_blocks=(), comm=None, ff_chunk_tokens=0):
         self.src = source() if callable(source) else source
         self.devs = [torch.device(d) for d in devices]
         self.n = len(self.devs)
@@ -268,6 +268,7 @@ class LTXTensorParallel:
                 raise ValueError(f"{name}: inner {f} does not split over {self.n} devices")
         self.attention, self.linear16_mode, self.reduce16 = attention, linear16, reduce16
         self.release_mode = release
+        self.ff_chunk_tokens = max(0, int(ff_chunk_tokens))   # 0: whole FFN at once; else rows per chunk past that
         self.block_ids = list(blocks) if blocks is not None else list(range(spec["nblocks"]))
         self.keep_model = keep_model
         self.check_blocks, self._checked = set(check_blocks), set()
@@ -553,14 +554,24 @@ class LTXTensorParallel:
         return self._reduce_out(parts, bias)
 
     def _ff(self, i, name, xs):
+        """FFN split by columns.  With ff_chunk_tokens set and more tokens than that, the up/gelu/down runs on row
+        chunks of at most ff_chunk_tokens, so the [tokens, inner/n] hidden never exists whole (long stage-2 clips)."""
         sd = self.shards[i]
         parts, bias = [], []
         for k in range(self.n):
             with self._dev(k):
-                h = F.gelu(self._lin(xs[k], sd[k][f"{name}.proj"], sd[k][f"{name}.proj.b"]), approximate="tanh")
-                parts.append(self._lin(h, sd[k][f"{name}.down"], partial=True))
+                x = xs[k]
+                s, c = x.shape[-2], self.ff_chunk_tokens
+                spans = [(0, s)] if not c or s <= c else [(s0, min(s, s0 + c)) for s0 in range(0, s, c)]
+                outs = []
+                for s0, s1 in spans:
+                    h = F.gelu(self._lin(x[..., s0:s1, :], sd[k][f"{name}.proj"], sd[k][f"{name}.proj.b"]),
+                               approximate="tanh")
+                    outs.append(self._lin(h, sd[k][f"{name}.down"], partial=True))
+                    del h
+                parts.append(outs[0] if len(outs) == 1 else torch.cat(outs, dim=-2))
                 bias.append(sd[k][f"{name}.down.b"])
-                del h
+                del outs
         return self._reduce_out(parts, bias)
 
     # ---------- the block (mirrors BasicAVTransformerBlock.forward) ----------
@@ -770,6 +781,9 @@ class LTXAVTensorParallel:
             # loader never copies their ~18 GB to a card and back to RAM.  Ignored when check_blocks is set (the check
             # runs ComfyUI's own block); the stock-block fallback (STG, guide masks) then raises instead of running.
             "skip_blocks": ("BOOLEAN", {"default": True}),
+            # 0 = off.  Else the FFN runs on row chunks of at most this many tokens whenever a pass has more, which
+            # bounds its [tokens, inner/n] hidden (e.g. 8192 leaves stage 1 untouched and chunks a 10 s stage 2).
+            "ff_chunk_tokens": ("INT", {"default": 0, "min": 0, "max": 1 << 20, "step": 256}),
         }}
 
     RETURN_TYPES = ("MODEL",)
@@ -777,7 +791,8 @@ class LTXAVTensorParallel:
     CATEGORY = "advanced/model"
     DESCRIPTION = "LTX-2.5 AV DiT split over several GPUs by heads/ffn (tensor parallel, NCCL all-reduce)."
 
-    def apply(self, model, unet_name, devices, attention, linear16, reduce16, release, check_blocks, skip_blocks=True):
+    def apply(self, model, unet_name, devices, attention, linear16, reduce16, release, check_blocks, skip_blocks=True,
+              ff_chunk_tokens=0):
         dm = model.get_model_object("diffusion_model")
         if not isinstance(dm, ltxav.LTXAVModel):
             raise ValueError("LTXAVTensorParallel needs an LTX-2.x audio-video model")
@@ -798,13 +813,15 @@ class LTXAVTensorParallel:
         m = _mod("p100_h3_tp", "p100_h3_tp.py").without_blocks(model, "transformer_blocks") if skip else model.clone()
         tp = LTXTensorParallel(lambda: GGUFSource(path), [d.strip() for d in devices.split(",") if d.strip()],
                                spec_from_model(dm), attention=attention, linear16=linear16, reduce16=reduce16,
-                               release=release, keep_model=m.model, check_blocks=checks)
+                               release=release, keep_model=m.model, check_blocks=checks,
+                               ff_chunk_tokens=ff_chunk_tokens)
         tp.blocks_dropped = skip
         for i, blk in enumerate(dm.transformer_blocks):
             m.set_model_patch_replace(tp.patch(i, blk), "dit", "double_block", i)
         m.add_callback(comfy.patcher_extension.CallbacksMP.ON_CLEANUP, tp.on_cleanup)
         log.info("[p100_ltx_tp] devices=%s attention=%s linear16=%s reduce16=%s release=%s checks=%s skip_blocks=%s "
-                 "(sampler's model %.2f GiB)", devices, attention, linear16, reduce16, release, checks, skip,
+                 "ff_chunk_tokens=%d (sampler's model %.2f GiB)", devices, attention, linear16, reduce16, release, checks,
+                 skip, ff_chunk_tokens,
                  m.model_size() / 2**30)
         return (m,)
 

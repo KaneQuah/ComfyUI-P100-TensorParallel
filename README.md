@@ -138,6 +138,8 @@ Replace the image, prompt and model file names with yours. Notes:
   (`"at_decode"`, which keeps them across LTX's two stages). So the text encoder and VAE get their memory back.
 - **`check_blocks`** on the LTX node (for example `0,47`) runs ComfyUI's own block next to the split one on the first
   forward of each stage and logs how far each is from an all-fp32 run. It turns `skip_blocks` off.
+- **`ff_chunk_tokens`** on the LTX node (default 0, off) runs the FFN on row chunks when a pass has more tokens
+  than this. On two cards, 8192 lets a 241-frame stage 2 fit. Stage 1 is untouched.
 - **`linear16="auto"`** on the LTX node means 16F linears. If ComfyUI was started through
   `tools/launch_comfyui.py`, it instead follows that launcher's mode file, so the rest of the DiT and the split
   blocks always agree. The launcher installs `tools/ltx_fp16_hook.py`, the one-card 16F path for LTX's other

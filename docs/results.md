@@ -59,6 +59,37 @@ The VAE is fp32, with tiles 384/64 px and 128/16 frames.
   | all-reduces (NCCL at ~85% of the P2P link rate) | 122 ms |
   | audio parts, norms and Python | 90 ms |
 
+### Two cards (x16 + x4 through the chipset, 2026-12-11)
+
+These are text-to-video runs of the same two-stage graph with `devices=cuda:0,cuda:1`. The setup:
+- Gemma is split over both cards by DisTorch (12 GB each plus CPU).
+- The fp32 VAE is on `cuda:1`.
+- The x4 card is behind the chipset (PHB). P2P is exact, but an NCCL all-reduce runs at only ~2.0 GB/s.
+
+| Clip | Total | Text enc. | Stage 1 (8 steps) | Stage 2 (3 steps) | Decode | Other |
+|---|---|---|---|---|---|---|
+| 193 frames (8 s) | 588 s | 8.5 s | 140 s (14.2 s/step, 5500 tokens) | 205 s (66.5 s/step, 22000 tokens) | 195 s, 16 tiles | 28 s |
+| 241 frames (10 s), `ff_chunk_tokens=8192` | 801 s | 8.7 s | 165 s (17.6 s/step, 6820 tokens) | 267 s (88 s/step, 27280 tokens) | 260 s, 24 tiles | 85 s |
+
+- **Memory:** shards are 9.18 GiB per card and build in 12.4–20.5 s.
+  - Without chunking, the 241-frame stage 2 runs out of memory on `cuda:0`. That card also holds the sampler's
+    3.6 GiB model, and the FFN's `[27280, 8192]` fp32 hidden needs 852 MiB.
+  - `ff_chunk_tokens=8192` runs the FFN in row chunks only when a pass has more tokens than that, so stage 1 is
+    untouched. The CPU test covers it, uneven chunks included.
+- **Decode** costs about 1 s per frame over the two cards, whatever the tiling. Measured on the 241-frame clip:
+
+  | VAE | Tiles | Decode | PSNR vs fp32/384 |
+  |---|---|---|---|
+  | fp32, 384 px / 128 frames | 24 | 257 s | reference |
+  | fp16, 384 px / 128 frames | 24 | 255 s | 49.9 dB |
+  | fp16, 512 px / 256 frames | 6 | 244 s | 40.5 dB |
+
+  fp32 with 512 px tiles runs out of memory. So decode time is set by the work per pixel, not by tile overlap.
+
+- **Batching two clips (B=2) was not pursued.** Sampling and decode are compute-bound and make up ~90% of a clip;
+  the fixed costs that batching would share (text encode, shard build, loads) are 30–90 s of 600–800 s. The 16F
+  attention fast path is also batch-1 only.
+
 ## MiniMax H3 (fp8_scaled DiT + 4-step turbo LoRA, 768×1344, 124 frames, 4 steps res_multistep)
 
 - **Tokens:** ~38400 per step.
