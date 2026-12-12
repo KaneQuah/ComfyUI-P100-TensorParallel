@@ -90,6 +90,46 @@ These are text-to-video runs of the same two-stage graph with `devices=cuda:0,cu
   the fixed costs that batching would share (text encode, shard build, loads) are 30–90 s of 600–800 s. The 16F
   attention fast path is also batch-1 only.
 
+- **Where a stage-2 block's time goes on two cards** (`bench/bench_ltx_block.py`: block 0's real Q8_0 shards,
+  synthetic activations, CUDA events on each card's stream; cuda:0 shown, cuda:1 is within 1–4%). The bench's
+  unlabelled wall time matches the real run: 68.4 s/step against 66.5 measured at 193 frames, 88.8 against 88 at
+  241. Softmax gate as before the change below.
+
+  | Part | 193 frames, 22000 tokens | 241 frames, 27280 tokens |
+  |---|---|---|
+  | linears: 16F GEMMs (~15 TFLOPS, the card's 16F ceiling) | 394 ms | 485 ms |
+  | linears: Q8_0 dequant + transpose, fp16/fp32 casts, fp32 small-M | 53 ms | 63 ms |
+  | video self-attention: QK^T GEMM | 180 ms (11.0 TFLOPS) | 283 ms (10.8) |
+  | video self-attention: softmax | 119 ms (torch, ~260 GB/s) | 131 ms (cubin, ~360 GB/s) |
+  | video self-attention: PV GEMMs + fp32 chunk sums | 155 + 9 ms (12.8 TFLOPS) | 235 + 13 ms (13.0) |
+  | text and audio↔video cross-attention cores | 40 ms | 47 ms |
+  | all-reduces: 4 × [tokens, 4096] fp16 at 2.0 GB/s, plus 10 small | 363 ms | 452 ms |
+  | norms, rope, adaLN, gates, Python | 118 ms | 145 ms |
+  | **block** | **1430 ms** | **1854 ms** |
+
+  - **Attention is the largest part, only just:** video self-attention is 32% / 36%, the linears 31% / 30%, the
+    all-reduces 25% / 24%. The all-reduces timed alone take the same time as in the block (361 / 448 ms), so they
+    are link time, not one card waiting for the other.
+  - **Inside attention the GEMMs are not the lever.** QK^T and PV run at 73–87% of the 15 TFLOPS 16F ceiling, and a
+    sweep of `GEMM_MQ` (2752–11000), `GEMM_HG` (1–4) and `GEMM_KC` (256–4096) at 16 heads × 22000 × 128 moved the
+    time by −1% to +3%, all within the same error against an fp32 reference.
+  - **The softmax was.** At 22000 keys a row fits torch's shared-memory kernel, and the cubin's gate (from 24512
+    keys, where it is bit-identical to torch) skipped it. The cubin is 1.25–1.32× faster than torch from 16384 keys
+    (9600 rows: 22000 keys 2.92 → 2.22 ms) and slower at 12288–14080, with the same max error against an fp32
+    softmax on every distribution tested. The gate is now 16384: the 22000-token softmax goes 119 → 92 ms and the
+    block 1422 → 1402 ms (1.4%, ~3 s per 8 s clip). One block's video output moves by 9.6e-4 of its max
+    (audio 2e-6), against 0.008–0.017 for TP vs fp32 on four cards. The 241-frame clips already used the cubin;
+    stage 1 (5500–6820 keys) and the four-card stage 2 (14080) stay on torch's kernel, so their numbers above hold.
+  - **A fused attention kernel would save at most the softmax and the chunk sums (~100 ms, 7%)** and would need a
+    hand-written fp16 GEMM that keeps up with cuBLAS on sm_60. Not worth it.
+  - **The bigger lever is hiding the all-reduces.** On this link NCCL mostly waits on PCIe, so it leaves the SMs
+    alone: a [22000, 4096] fp16 all-reduce on a side stream next to the video FFN's two 16F GEMMs (195 ms) hid
+    72.6 of its 89.6 ms, the GEMMs slowing by 17 ms. Splitting each row-split linear's output into row chunks
+    (the FFN already has `ff_chunk_tokens`; attention's out projection can follow its 9600-row query chunks) and
+    all-reducing chunk j while chunk j+1 computes could save an estimated 200–280 ms of the 1400 ms block (14–19%,
+    ~30–40 s per 8 s clip in stage 2, a little more in stage 1). On four cards with 6.6 GB/s P2P the same idea gave
+    H3 only 4% (see Tried and dropped), because there NCCL competed with the GEMMs for SMs and memory bandwidth.
+
 ## MiniMax H3 (fp8_scaled DiT + 4-step turbo LoRA, 768×1344, 124 frames, 4 steps res_multistep)
 
 - **Tokens:** ~38400 per step.

@@ -2,8 +2,9 @@
 
     COMFYUI_DIR=/path/to/ComfyUI python tests/gpu_test_softmax_rows.py
 
-Rows of 24512..40952 fp16 keys (the lengths the kernel takes; H3's attention rows are 38400) from several score
-distributions, compared with torch.softmax bit for bit, then 8192 rows x 38400 keys timed both ways.  Build the cubin
+Rows of 24512..40952 fp16 keys (H3's attention rows are 38400) from several score distributions, compared with
+torch.softmax bit for bit; rows of 16384..24504 keys (LTX stage 2 on two cards: 22000), where torch uses another
+kernel, compared with an fp32 softmax (error no larger than torch's); then 8192 rows x 38400 keys timed both ways.  Build the cubin
 first (kernels/build.sh).
 """
 import os
@@ -36,6 +37,18 @@ for n in (24512, 30000, 38400, 40952):
         same = torch.equal(ref, out)
         fails += not same
         print(f"{'ok  ' if same else 'FAIL'} n={n:5d} {name:6s} bit-identical {same}", flush=True)
+
+# 16384..24511 keys: torch uses its shared-memory kernel (another summation order), so compare both with fp32
+for n in (16384, 22000, 24504):
+    for name, scale, shift in (("normal", 1.0, 0.0), ("wide", 8.0, 0.0), ("peaked", 30.0, -5.0), ("flat", 0.01, 3.0)):
+        x = (torch.randn(64, n, device=dev, generator=g) * scale + shift).half()
+        ref32 = torch.softmax(x.float(), dim=-1)
+        et = (torch.softmax(x, dim=-1).float() - ref32).abs().max().item()
+        ec = (prec.softmax_(x.clone()).float() - ref32).abs().max().item()
+        good = ec <= et * 1.01 + 1e-7
+        fails += not good
+        print(f"{'ok  ' if good else 'FAIL'} n={n:5d} {name:6s} max|err| vs fp32: cubin {ec:.3g}, torch {et:.3g}",
+              flush=True)
 
 x = torch.randn(8192, 38400, device=dev, generator=g).half()
 
