@@ -206,3 +206,15 @@ its own VAE, and Ray's memory monitor killed a worker at 95% of 62.5 GB.
   up after ~1.5 s (PSNR 22.1 dB vs 4 steps). Kept at 4.
 - **Attention pass sizing** (query rows × heads per pass, per-head vs batched PV): every variant was bit-identical,
   and the best saved ~3% of attention time. The softmax kernel was the real lever.
+
+### Fused fp32 neighborhood attention for the LTX-2.5 decode (kernels/p100_na3d.cu)
+
+`VAEDecodeTiledMultiGPU(p100_na3d=True)` routes the decoder's `comfy_kitchen.na3d` calls (sm < 80, fp32, head dim 64)
+through a fused kernel: 64-query blocks, the block's key region streamed in 32-key chunks, online softmax, warps
+skip chunks outside their rows' windows. `tests/gpu_test_na3d.py`, one P100:
+
+- Accuracy vs eager na3d (fp32), 13 cases (the 5 decoder shapes, clamped/odd/even kernels, causal axes, B = 2):
+  max abs 4.8e-6, rel <= 4.8e-7; against fp64 the kernel's error matches eager's (e.g. 6.2e-6 vs 6.5e-6).
+- Hot call (1,129,96,96,4,64), k 11^3: kernel 0.677 s (2.39 useful TFLOPS); eager 3.343 s at the default budget
+  (4.9x), 1.703 s at 2^22 (2.5x).
+- Not measured yet: per-tile and 193-frame clip times through the node, decode PSNR vs eager.
