@@ -140,6 +140,9 @@ Replace the image, prompt and model file names with yours. Notes:
   forward of each stage and logs how far each is from an all-fp32 run. It turns `skip_blocks` off.
 - **`ff_chunk_tokens`** on the LTX node (default 0, off) runs the FFN on row chunks when a pass has more tokens
   than this. On two cards, 8192 lets a 241-frame stage 2 fit. Stage 1 is untouched.
+- **`na_tile_budget`** on `VAEDecodeTiledMultiGPU` (default 0, off) sets comfy_kitchen's eager neighborhood-attention
+  tile budget to 2^n for the decode. 22 makes the LTX-2.5 decode 1.5x faster on Pascal with the same output to fp32
+  rounding (see `docs/results.md`).
 - **`linear16="auto"`** on the LTX node means 16F linears. If ComfyUI was started through
   `tools/launch_comfyui.py`, it instead follows that launcher's mode file, so the rest of the DiT and the split
   blocks always agree. The launcher installs `tools/ltx_fp16_hook.py`, the one-card 16F path for LTX's other

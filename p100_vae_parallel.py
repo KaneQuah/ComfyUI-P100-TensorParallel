@@ -21,6 +21,12 @@ VAEDecodeTiledMultiGPU routes an H3 VAE here too.  A 124-frame 768x1344 clip is 
 cards take two rounds: 2/7 of the one-card time is this split's floor.
 tests/test_vae_h3_parallel_cpu.py checks the identity on a small random VAE at T = 2..37 and the OOM hand-back;
 tests/gpu_test_vae_h3.py checks it on the real VAE.  Measured numbers: docs/results.md.
+
+na_tile_budget (opt-in, 0 = leave it): LTX-2.5's decoder is a neighborhood-attention transformer, and below sm_80
+comfy_kitchen runs na3d through its eager path, which tiles the queries and runs masked SDPA over each tile's whole
+key region.  Its tile budget (NA_SCORE_BUDGET, 2^25 elements) makes the full-resolution 11x11x11 calls compute
+9.8x the window's keys per query; 2^22 cuts that to 3.7x and a 384 px / 128-frame fp32 tile from 34.7 to 20.2 s on
+a P100 (same output to fp32 rounding, 142 dB; same peak memory).  Smaller budgets get slower (Python per tile).
 """
 import collections
 import contextlib
@@ -364,6 +370,23 @@ class VAEDecodeMultiGPU:
         return (images,)
 
 
+@contextlib.contextmanager
+def _na_budget(log2):
+    """Set comfy_kitchen's eager na3d tile budget to 2**log2 for the call (0: leave it)."""
+    try:
+        from comfy_kitchen.backends.eager import na
+    except ImportError:
+        na = None
+    if not log2 or na is None:
+        yield
+        return
+    old, na.NA_SCORE_BUDGET = na.NA_SCORE_BUDGET, 2 ** log2
+    try:
+        yield
+    finally:
+        na.NA_SCORE_BUDGET = old
+
+
 class VAEDecodeTiledMultiGPU:
     @classmethod
     def INPUT_TYPES(cls):
@@ -374,6 +397,9 @@ class VAEDecodeTiledMultiGPU:
             "temporal_size": ("INT", {"default": 128, "min": 8, "max": 4096, "step": 4}),
             "temporal_overlap": ("INT", {"default": 16, "min": 4, "max": 4096, "step": 4}),
             "devices": ("STRING", {"default": "cuda:0,cuda:1,cuda:2,cuda:3"}),
+        }, "optional": {
+            "na_tile_budget": ("INT", {"default": 0, "min": 0, "max": 30, "tooltip":
+                "log2 of comfy_kitchen's eager na3d tile budget (0 = leave it; 22 = 1.7x faster LTX-2.5 decode on Pascal)"}),
         }}
 
     RETURN_TYPES = ("IMAGE",)
@@ -381,7 +407,11 @@ class VAEDecodeTiledMultiGPU:
     CATEGORY = "latent"
     DESCRIPTION = "VAEDecodeTiled with the tiles decoded on several GPUs at once (same tiles, same blend)."
 
-    def decode(self, vae, samples, tile_size, overlap, temporal_size, temporal_overlap, devices):
+    def decode(self, vae, samples, tile_size, overlap, temporal_size, temporal_overlap, devices, na_tile_budget=0):
+        with _na_budget(na_tile_budget):
+            return self._decode(vae, samples, tile_size, overlap, temporal_size, temporal_overlap, devices)
+
+    def _decode(self, vae, samples, tile_size, overlap, temporal_size, temporal_overlap, devices):
         tp = sys.modules.get("p100_ltx_tp")   # LTXAVTensorParallel(release="at_decode") leaves its shards for us to free
         if tp is not None:
             tp.release_all()

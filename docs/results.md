@@ -86,6 +86,25 @@ These are text-to-video runs of the same two-stage graph with `devices=cuda:0,cu
 
   fp32 with 512 px tiles runs out of memory. So decode time is set by the work per pixel, not by tile overlap.
 
+- **Where fp32 decode time goes** (one 384 px / 128-frame tile on one P100, `torch.profiler`): LTX-2.5's decoder is a
+  neighborhood-attention transformer, not a conv VAE. 79% of a 34.7 s tile is PyTorch's fp32 memory-efficient SDPA
+  kernel (`fmha_cutlassF_f32`), 12% the linears (sgemm), the rest elementwise.
+  - `comfy_kitchen`'s fused `na3d` needs sm_80 and fp16/bf16, so on Pascal every call takes its eager path: query tiles
+    with masked SDPA over the tile's whole key region. Its default tile budget (2^25) makes the 8 full-resolution
+    calls (`[129, 96, 96]` tokens, 4 heads, 11x11x11 window, 27.4 s of the tile) attend 13068 keys per query for a
+    1331-key window: 9.8x the needed work.
+  - `na_tile_budget=22` on `VAEDecodeTiledMultiGPU` (2^22) gives `[9, 6, 6]` query tiles, 3.7x waste:
+
+    | Budget | Hot call | Tile (1 card) | 193-frame decode (2 cards, 16 tiles) | vs default |
+    |---|---|---|---|---|
+    | 2^25 (default) | 3.33 s | 34.7 s | 189.9 s | reference |
+    | 2^23 | 1.95 s | 23.1 s | | 142 dB |
+    | 2^22 | 1.65 s | 20.2 s | **125.5 s** | 143 dB, max diff 4.7e-6 |
+
+    Same peak memory. Smaller budgets get slower (Python per tile). On the 63-clip run this would save ~65 s a clip,
+    ~1.1 h of 10.75 h. The remaining 3.7x is the next lever: a direct na3d kernel for sm_60 (fp32, or 16F GEMMs like
+    the DiT attention) would compute only the 1331-key window, ~2-3 s instead of ~13 s per tile.
+
 - **Batching two clips (B=2) was not pursued.** Sampling and decode are compute-bound and make up ~90% of a clip;
   the fixed costs that batching would share (text encode, shard build, loads) are 30–90 s of 600–800 s. The 16F
   attention fast path is also batch-1 only.
