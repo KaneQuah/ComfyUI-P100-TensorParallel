@@ -31,6 +31,7 @@ ap.add_argument("devices", nargs="?", default="cuda:0,cuda:1")
 ap.add_argument("--ffc", type=int, default=8192)
 ap.add_argument("--iters", type=int, default=3)
 ap.add_argument("--no-profile", action="store_true")
+ap.add_argument("--overlap", action="store_true", help="overlap_comm=True (wall time and --dump only, no profile)")
 ap.add_argument("--sm-min", type=int, default=0, help="override p100_h3_precision._SM_MIN (24512 = the old gate)")
 ap.add_argument("--dump", default="", help="save one block's (video, audio) output from fresh inputs to this file")
 A = ap.parse_args()
@@ -90,10 +91,11 @@ MODULE = type("M", (), {n: _Mod() for n in tpm.ATTNS})()
 
 
 def main():
-    print(f"frames {A.frames}: {S} video tokens, {SA} audio, {TT} text; devices {DEVS}; ff_chunk_tokens {A.ffc}",
+    print(f"frames {A.frames}: {S} video tokens, {SA} audio, {TT} text; devices {DEVS}; ff_chunk_tokens {A.ffc}; "
+          f"overlap_comm {A.overlap}",
           flush=True)
     tp = tpm.LTXTensorParallel(tpm.GGUFSource(A.gguf), DEVS, SPEC, blocks=[0], ff_chunk_tokens=A.ffc,
-                               release="after_sampling")
+                               release="after_sampling", overlap_comm=A.overlap)
     tp.build()
     if A.sm_min:
         tp.P._SM_MIN = A.sm_min
@@ -122,7 +124,7 @@ def main():
     wall = (time.time() - t0) / A.iters
     print(f"wall: {wall * 1e3:.0f} ms per block (mean of {A.iters}); x48 blocks = {wall * 48:.1f} s per step; "
           f"peak alloc {['%.2f GiB' % p for p in peak]}", flush=True)
-    if A.no_profile:
+    if A.no_profile or A.overlap:   # the labelled copies below do not follow the comm stream
         return
 
     # ---- labelled run: CUDA event pairs on each card's stream (all work per card is on its default stream) ----

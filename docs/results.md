@@ -124,11 +124,28 @@ These are text-to-video runs of the same two-stage graph with `devices=cuda:0,cu
     hand-written fp16 GEMM that keeps up with cuBLAS on sm_60. Not worth it.
   - **The bigger lever is hiding the all-reduces.** On this link NCCL mostly waits on PCIe, so it leaves the SMs
     alone: a [22000, 4096] fp16 all-reduce on a side stream next to the video FFN's two 16F GEMMs (195 ms) hid
-    72.6 of its 89.6 ms, the GEMMs slowing by 17 ms. Splitting each row-split linear's output into row chunks
-    (the FFN already has `ff_chunk_tokens`; attention's out projection can follow its 9600-row query chunks) and
-    all-reducing chunk j while chunk j+1 computes could save an estimated 200–280 ms of the 1400 ms block (14–19%,
-    ~30–40 s per 8 s clip in stage 2, a little more in stage 1). On four cards with 6.6 GB/s P2P the same idea gave
-    H3 only 4% (see Tried and dropped), because there NCCL competed with the GEMMs for SMs and memory bandwidth.
+    72.6 of its 89.6 ms, the GEMMs slowing by 17 ms. On four cards with 6.6 GB/s P2P the same idea gave H3 only 4%
+    (see Tried and dropped), because there NCCL competed with the GEMMs for SMs and memory bandwidth.
+
+- **`overlap_comm`** (LTX node, off by default) does that. Every NCCL call goes through one comm stream per card,
+  in program order. Each attention's out projection runs per 9600-row query chunk as soon as that chunk's attention
+  is done on every card; the FFN's down projection runs per `ff_chunk_tokens` chunk (8192 rows when that is 0).
+  Each chunk is written straight into the layer's output buffer and all-reduced on the comm stream while the next
+  chunk computes; the sub-layer waits once at the end. The all-reduce is elementwise, so nothing changes: one
+  block's video and audio outputs are bit-identical with and without it at both lengths.
+
+  | Stage-2 block, softmax gate 16384 | without | `overlap_comm` |
+  |---|---|---|
+  | 193 frames, 22000 tokens | 1405 ms (67.5 s/step) | **1290 ms (61.9 s/step), −8.2%** |
+  | 241 frames, 27280 tokens | 1864 ms (89.5 s/step) | **1706 ms (81.9 s/step), −8.5%** |
+
+  - That is ~17 s per 8 s clip and ~23 s per 10 s clip (3 stage-2 steps), against the 14–19% hoped for. The
+    video self-attention and FFN all-reduces hide behind the next chunk's attention or GEMMs, but the text and
+    audio→video cross-attentions have only the gate and out projection (~8 ms per 9600 rows) to hide a ~39 ms
+    chunk behind, and every sub-layer's last chunk is exposed.
+  - FFN chunks of 4096 or 5504 instead of 8192: 1295 / 1297 ms, no better.
+  - Stage 1 (5500–6820 tokens) is one query chunk and one FFN chunk, so nothing overlaps there.
+  - Not measured on four cards, where the H3 result above suggests little gain.
 
 ## MiniMax H3 (fp8_scaled DiT + 4-step turbo LoRA, 768×1344, 124 frames, 4 steps res_multistep)
 

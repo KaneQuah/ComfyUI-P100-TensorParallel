@@ -140,6 +140,9 @@ Replace the image, prompt and model file names with yours. Notes:
   forward of each stage and logs how far each is from an all-fp32 run. It turns `skip_blocks` off.
 - **`ff_chunk_tokens`** on the LTX node (default 0, off) runs the FFN on row chunks when a pass has more tokens
   than this. On two cards, 8192 lets a 241-frame stage 2 fit. Stage 1 is untouched.
+- **`overlap_comm`** on the LTX node (default off) all-reduces the attention out projections and the FFN down
+  projection in row chunks on a second CUDA stream while the next chunk computes. Outputs are bit-identical. On two
+  cards behind the chipset it makes a stage-2 block 8% faster; stage 1 is too short to gain.
 - **`linear16="auto"`** on the LTX node means 16F linears. If ComfyUI was started through
   `tools/launch_comfyui.py`, it instead follows that launcher's mode file, so the rest of the DiT and the split
   blocks always agree. The launcher installs `tools/ltx_fp16_hook.py`, the one-card 16F path for LTX's other

@@ -21,6 +21,9 @@ Numerics (the fast path on Pascal, which has no bf16 and where torch never uses 
 Row-split partials of 16F linears are all-reduced in fp16 (reduce16): the single-card GEMM already accumulates the
 whole K in fp16, and this halves the traffic.  Summation order differs from one card, so outputs match to rounding,
 not bit for bit (tests/test_ltx_tp_cpu.py checks the split math in fp32 on CPU; check_blocks compares in a real run).
+overlap_comm: every NCCL call goes through one comm stream per card, and the attention out projections (per query
+chunk) and FFN down projection (per row chunk) are all-reduced chunk by chunk while the next chunk computes.  Same
+values as without it; ~8% off a stage-2 block on two cards behind the chipset (docs/results.md).
 
 Weights: each card keeps only its shard in the GGUF's own Q8_0 (~4.6 GiB per card for 4 cards), read straight from
 the file, so the GGUF loader needs only a small GPU allocation.  LoRA/weight patches on the blocks are not supported
@@ -229,7 +232,7 @@ class CpuComm:
     """all_reduce / broadcast over a list of tensors on one host (tests)."""
 
     @staticmethod
-    def all_reduce(parts):
+    def all_reduce(parts, streams=None):
         s = parts[0].clone()
         for p in parts[1:]:
             s += p.to(s.device)
@@ -237,25 +240,33 @@ class CpuComm:
             p.copy_(s)
 
     @staticmethod
-    def broadcast(parts):
+    def broadcast(parts, streams=None):
         for p in parts[1:]:
             p.copy_(parts[0])
 
 
 class NcclComm:
     @staticmethod
-    def all_reduce(parts):
-        nccl.all_reduce(parts)
+    def all_reduce(parts, streams=None):
+        nccl.all_reduce(parts, streams=streams)
 
     @staticmethod
-    def broadcast(parts):
-        nccl.broadcast(parts, root=0)
+    def broadcast(parts, streams=None):
+        nccl.broadcast(parts, root=0, streams=streams)
+
+
+OVERLAP_ROWS = 8192   # overlap_comm: FFN row chunk when ff_chunk_tokens is 0
+
+
+def _nout(sh):
+    """Output features of a weight shard."""
+    return sh.n if isinstance(sh, _Q8) else sh.t.shape[0]
 
 
 # ---------------- the split block ----------------
 class LTXTensorParallel:
     def __init__(self, source, devices, spec, *, attention="gemm16", linear16="auto", reduce16=True, release="at_decode",
-                 blocks=None, keep_model=None, check_blocks=(), comm=None, ff_chunk_tokens=0):
+                 blocks=None, keep_model=None, check_blocks=(), comm=None, ff_chunk_tokens=0, overlap_comm=False):
         self.src = source() if callable(source) else source
         self.devs = [torch.device(d) for d in devices]
         self.n = len(self.devs)
@@ -269,6 +280,8 @@ class LTXTensorParallel:
         self.attention, self.linear16_mode, self.reduce16 = attention, linear16, reduce16
         self.release_mode = release
         self.ff_chunk_tokens = max(0, int(ff_chunk_tokens))   # 0: whole FFN at once; else rows per chunk past that
+        self.overlap_comm = bool(overlap_comm)
+        self._cs = None               # overlap_comm: one comm stream per card; every NCCL call then goes through it
         self.block_ids = list(blocks) if blocks is not None else list(range(spec["nblocks"]))
         self.keep_model = keep_model
         self.check_blocks, self._checked = set(check_blocks), set()
@@ -416,9 +429,9 @@ class LTXTensorParallel:
             raise ValueError(f"p100_ltx_tp: the model runs on {vx0.device}, the first TP device must match")
         vxs = [vx0.contiguous()] + [torch.empty_like(vx0, device=d) for d in self.devs[1:]]
         axs = [ax0.contiguous()] + [torch.empty_like(ax0, device=d) for d in self.devs[1:]]
-        self.comm.broadcast(vxs)
+        self._sync_comm(self.comm.broadcast, vxs)
         if ax0.numel():
-            self.comm.broadcast(axs)
+            self._sync_comm(self.comm.broadcast, axs)
         sa = self.spec["attn"]
         per = []
         for k, d in enumerate(self.devs):
@@ -448,16 +461,19 @@ class LTXTensorParallel:
         return torch.cuda.device(d) if d.type == "cuda" else _Null()
 
     # ---------- linear / attention primitives ----------
-    def _lin(self, x, sh, bias=None, partial=False):
+    def _lin(self, x, sh, bias=None, partial=False, out=None, m_gate=None):
         """x [..., K] -> [..., N] like the fp16 hook (16F iff lin16 and M >= 256).  partial=True: no bias, and the 16F
-        result stays fp16 when reduce16 (the caller all-reduces it)."""
+        result stays fp16 when reduce16 (the caller all-reduces it).  Row chunks of one layer (overlap_comm) pass
+        the layer's whole M as m_gate, so every chunk takes the path the whole layer would, and out= a contiguous
+        slice of the layer's output buffer (the GEMM writes straight into it when the dtypes agree)."""
         k = x.shape[-1]
         m = x.numel() // k
-        if self.lin16 and m >= MIN_M and x.is_cuda:
+        if self.lin16 and (m_gate or m) >= MIN_M and x.is_cuda:
             wt = sh.w16().t().contiguous()
             n = wt.shape[1]
             x2 = x.reshape(m, k).half().contiguous()
-            y = torch.empty(m, n, device=x.device, dtype=torch.float16)
+            direct = out is not None and partial and self.reduce16 and out.dtype == torch.float16
+            y = out.view(m, n) if direct else torch.empty(m, n, device=x.device, dtype=torch.float16)
             self.P._gemm(0, 0, n, m, k, 1.0, wt.data_ptr(), n, 0, x2.data_ptr(), k, 0, y.data_ptr(), n, 0, 1)
             del wt, x2
             if not (partial and self.reduce16):
@@ -466,10 +482,51 @@ class LTXTensorParallel:
                     y += bias
         else:   # ATen's linear, not F.linear: the fp16 hook wraps F.linear and would take M >= 256 calls to 16F
             y = torch._C._nn.linear(x.reshape(m, k), sh.w32(), bias)
-        return y.view(*x.shape[:-1], y.shape[-1])
+        y = y.view(*x.shape[:-1], y.shape[-1])
+        if out is not None and y.data_ptr() != out.data_ptr():
+            out.copy_(y)
+            y = out
+        return y
+
+    def _part_dtype(self, m, x):
+        """dtype of a row-split linear's partial output for a layer of m rows (what _lin(partial=True) returns)."""
+        return torch.float16 if self.lin16 and m >= MIN_M and x.is_cuda and self.reduce16 else torch.float32
+
+    # ---------- communication ----------
+    def _comm_streams(self):
+        if not self.overlap_comm or self.devs[0].type != "cuda":
+            return None
+        if self._cs is None:
+            self._cs = [torch.cuda.Stream(d) for d in self.devs]
+        return self._cs
+
+    def _start_comm(self, fn, parts):
+        """Queue fn(parts) (all_reduce / broadcast).  With overlap_comm it runs on the comm streams once the work
+        already queued on each card's current stream is done, and the caller's next kernels do not wait for it.
+        Every NCCL call goes through these streams, so the calls reach NCCL in the same order on every card."""
+        cs = self._comm_streams()
+        if cs is None:
+            fn(parts)
+            return
+        for k, d in enumerate(self.devs):
+            cs[k].wait_stream(torch.cuda.current_stream(d))
+        fn(parts, streams=cs)
+
+    def _join_comm(self):
+        """Make each card's current stream wait for everything queued on its comm stream."""
+        if self._cs is not None and self.overlap_comm:
+            for k, d in enumerate(self.devs):
+                torch.cuda.current_stream(d).wait_stream(self._cs[k])
+
+    def _sync_comm(self, fn, parts):
+        self._start_comm(fn, parts)
+        self._join_comm()
 
     def _reduce_out(self, parts, bias):
-        self.comm.all_reduce(parts)
+        self._sync_comm(self.comm.all_reduce, parts)
+        return self._post(parts, bias)
+
+    def _post(self, parts, bias):
         out = []
         for k in range(self.n):
             with self._dev(k):
@@ -496,7 +553,7 @@ class LTXTensorParallel:
                 qs.append(q)
                 ks.append(kk)
                 vs.append(v)
-        self.comm.all_reduce(ss)       # q_norm / k_norm span all heads
+        self._sync_comm(self.comm.all_reduce, ss)       # q_norm / k_norm span all heads
         inner = heads * dh
         outs, gens = [], []
         for k in range(self.n):
@@ -532,6 +589,8 @@ class LTXTensorParallel:
                     outs.append(o)
                     gens.append(None)
         qs = ks = vs = ss = None
+        if self.overlap_comm and all(g is not None for g in gens):
+            return self._attn_out_overlapped(i, name, xs, outs, gens, hl, dh)
         live = [k for k, g in enumerate(gens) if g is not None]
         while live:                    # round-robin: one query chunk per card per turn keeps all cards fed
             for k in list(live):
@@ -553,9 +612,65 @@ class LTXTensorParallel:
                 bias.append(sd[k][f"{name}.out.b"])
         return self._reduce_out(parts, bias)
 
+    def _attn_out_overlapped(self, i, name, xs, outs, gens, hl, dh):
+        """overlap_comm with every card on the gemm16 path: after each query chunk of attention (all cards), its rows
+        go through the gate and the row-split out projection into one buffer per card, and that slice's all-reduce
+        starts on the comm streams while the next chunk's attention runs.  Same values as the path below."""
+        sd = self.shards[i]
+        s = xs[0].shape[1]
+        mq = min(self.P.GEMM_MQ, s)          # _attn_chunks yields once per query chunk of this many rows
+        nout = _nout(sd[0][f"{name}.out"])
+        bufs = []
+        for k in range(self.n):
+            with self._dev(k):
+                bufs.append(torch.empty(1, s, nout, device=self.devs[k], dtype=self._part_dtype(s, xs[k])))
+        for q0 in range(0, s, mq):
+            q1 = min(s, q0 + mq)
+            for k in range(self.n):
+                with self._dev(k):
+                    next(gens[k])
+            for k in range(self.n):
+                with self._dev(k):
+                    o = outs[k][q0:q1].reshape(1, q1 - q0, hl * dh).float()
+                    if f"{name}.gate" in sd[k]:
+                        gl = self._lin(xs[k][:, q0:q1], sd[k][f"{name}.gate"], sd[k][f"{name}.gate.b"], m_gate=s)
+                        o = (o.view(1, q1 - q0, hl, dh) * (2.0 * torch.sigmoid(gl)).unsqueeze(-1)).view(
+                            1, q1 - q0, hl * dh)
+                    self._lin(o, sd[k][f"{name}.out"], partial=True, out=bufs[k][:, q0:q1], m_gate=s)
+            self._start_comm(self.comm.all_reduce, [b[:, q0:q1] for b in bufs])
+        for g in gens:                       # every chunk was taken: run the generators to their end
+            next(g, None)
+        self._join_comm()
+        return self._post(bufs, [sd[k][f"{name}.out.b"] for k in range(self.n)])
+
+    def _ff_overlapped(self, i, name, xs):
+        """overlap_comm: the FFN on row chunks (ff_chunk_tokens, else OVERLAP_ROWS), every card's down projection of
+        a chunk written into one buffer per card and all-reduced on the comm streams while the next chunk runs."""
+        sd = self.shards[i]
+        s = xs[0].shape[-2]
+        c = self.ff_chunk_tokens or OVERLAP_ROWS
+        nout = _nout(sd[0][f"{name}.down"])
+        bufs = []
+        for k in range(self.n):
+            with self._dev(k):
+                bufs.append(torch.empty(1, s, nout, device=self.devs[k], dtype=self._part_dtype(s, xs[k])))
+        for s0 in range(0, s, c):
+            s1 = min(s, s0 + c)
+            for k in range(self.n):
+                with self._dev(k):
+                    h = F.gelu(self._lin(xs[k][:, s0:s1], sd[k][f"{name}.proj"], sd[k][f"{name}.proj.b"], m_gate=s),
+                               approximate="tanh")
+                    self._lin(h, sd[k][f"{name}.down"], partial=True, out=bufs[k][:, s0:s1], m_gate=s)
+                    del h
+            self._start_comm(self.comm.all_reduce, [b[:, s0:s1] for b in bufs])
+        self._join_comm()
+        return self._post(bufs, [sd[k][f"{name}.down.b"] for k in range(self.n)])
+
     def _ff(self, i, name, xs):
         """FFN split by columns.  With ff_chunk_tokens set and more tokens than that, the up/gelu/down runs on row
         chunks of at most ff_chunk_tokens, so the [tokens, inner/n] hidden never exists whole (long stage-2 clips)."""
+        if self.overlap_comm and xs[0].shape[0] == 1:
+            return self._ff_overlapped(i, name, xs)
         sd = self.shards[i]
         parts, bias = [], []
         for k in range(self.n):
@@ -784,6 +899,10 @@ class LTXAVTensorParallel:
             # 0 = off.  Else the FFN runs on row chunks of at most this many tokens whenever a pass has more, which
             # bounds its [tokens, inner/n] hidden (e.g. 8192 leaves stage 1 untouched and chunks a 10 s stage 2).
             "ff_chunk_tokens": ("INT", {"default": 0, "min": 0, "max": 1 << 20, "step": 256}),
+            # True: the big row-split linears (attention out projections, FFN down) are all-reduced in row chunks on
+            # a second CUDA stream while the next chunk computes.  Same values; pays off on slow links (two cards
+            # through the chipset: docs/results.md).
+            "overlap_comm": ("BOOLEAN", {"default": False}),
         }}
 
     RETURN_TYPES = ("MODEL",)
@@ -792,7 +911,7 @@ class LTXAVTensorParallel:
     DESCRIPTION = "LTX-2.5 AV DiT split over several GPUs by heads/ffn (tensor parallel, NCCL all-reduce)."
 
     def apply(self, model, unet_name, devices, attention, linear16, reduce16, release, check_blocks, skip_blocks=True,
-              ff_chunk_tokens=0):
+              ff_chunk_tokens=0, overlap_comm=False):
         dm = model.get_model_object("diffusion_model")
         if not isinstance(dm, ltxav.LTXAVModel):
             raise ValueError("LTXAVTensorParallel needs an LTX-2.x audio-video model")
@@ -814,14 +933,14 @@ class LTXAVTensorParallel:
         tp = LTXTensorParallel(lambda: GGUFSource(path), [d.strip() for d in devices.split(",") if d.strip()],
                                spec_from_model(dm), attention=attention, linear16=linear16, reduce16=reduce16,
                                release=release, keep_model=m.model, check_blocks=checks,
-                               ff_chunk_tokens=ff_chunk_tokens)
+                               ff_chunk_tokens=ff_chunk_tokens, overlap_comm=overlap_comm)
         tp.blocks_dropped = skip
         for i, blk in enumerate(dm.transformer_blocks):
             m.set_model_patch_replace(tp.patch(i, blk), "dit", "double_block", i)
         m.add_callback(comfy.patcher_extension.CallbacksMP.ON_CLEANUP, tp.on_cleanup)
         log.info("[p100_ltx_tp] devices=%s attention=%s linear16=%s reduce16=%s release=%s checks=%s skip_blocks=%s "
-                 "ff_chunk_tokens=%d (sampler's model %.2f GiB)", devices, attention, linear16, reduce16, release, checks,
-                 skip, ff_chunk_tokens,
+                 "ff_chunk_tokens=%d overlap_comm=%s (sampler's model %.2f GiB)", devices, attention, linear16, reduce16,
+                 release, checks, skip, ff_chunk_tokens, overlap_comm,
                  m.model_size() / 2**30)
         return (m,)
 
