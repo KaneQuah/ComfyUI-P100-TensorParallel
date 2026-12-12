@@ -195,6 +195,55 @@ These are text-to-video runs of the same two-stage graph with `devices=cuda:0,cu
     identical to the render without it; the two mp4s differ only in the embedded graph (`"overlap_comm": true`).
   - Not measured on four cards, where the H3 result above suggests little gain.
 
+- **Everything together, in ComfyUI** (2026-12-13, `main` after the merges): the run's graph plus `overlap_comm`
+  and `p100_na3d`, same prompts and seeds as the first two clips of the 63-clip run.
+
+  | Clip | Total | Stage 1 | Stage 2 | Decode |
+  |---|---|---|---|---|
+  | E01C1, 193 frames, before | 588 s | 139.8 s | 205.2 s | 194.9 s |
+  | E01C1, now | **447 s** | 137.9 s | 185.6 s | 76.8 s |
+  | E01C3, 241 frames, before | 801 s | 165.4 s | 267.3 s | 259.8 s |
+  | E01C3, now | **558 s** | 169.4 s | 244.9 s | 99.2 s |
+
+  - The "before" totals include a cold model load (28 s / 85 s "other"); per stage, stage 2 is ~9% faster and
+    decode 2.5–2.6× faster.
+  - Against the old clips: 46.5 / 50.2 dB PSNR, SSIM 0.995, the same take (the softmax gate changes stage 2's
+    rounding at 22000 keys; the decode matches eager to fp32 rounding). Frame counts, audio and length identical.
+  - Peak memory is unchanged: the 241-frame clip still peaks at 16.2 GiB on `cuda:0`.
+
+- **Per stage, before and after** (before: means over the 63-clip run; after: those means with the measured stage 2
+  and decode above swapped in):
+
+  | Stage | 8 s clip before | after | 10 s clip before | after | What changed |
+  |---|---|---|---|---|---|
+  | Text encode (Gemma reload + encode) | 24.8 s | 24.8 s | 24.6 s | 24.6 s | nothing |
+  | Stage 1, 8 steps | 137.2 s | 137.2 s | 164.4 s | 164.4 s | nothing kept |
+  | Upscale, audio decode, save | 10.6 s | 10.6 s | 12.5 s | 12.5 s | nothing |
+  | Stage 2, 3 steps | 204.8 s | 185.6 s | 268.1 s | 244.9 s | `overlap_comm`, softmax gate 16384 |
+  | Video decode | 197.3 s | 76.8 s | 261.9 s | 99.2 s | `p100_na3d` |
+  | **Clip** | **575 s** | **~436 s (−24%)** | **732 s** | **~546 s (−25%)** | |
+
+  The 63-clip run (38 × 8 s, 23 × 10 s, plus the two pilots) goes from 10.75 h to ~8.1 h. Of the new ~436 s clip,
+  stage 2 is 43%, stage 1 32%, decode 18%, text encode 6%; sampling is now mostly GEMMs and attention at 73–87% of
+  the 16F ceiling.
+
+- **Forcing NCCL P2P** (`NCCL_P2P_LEVEL=PHB` or `SYS`). By default NCCL uses its SHM transport (through host memory)
+  for these two cards behind the chipset; with the variable it uses P2P/direct pointer. Raw P2P copies run at
+  3.27 / 3.29 GB/s each way and are exact.
+
+  | [22000, 4096] fp16 all-reduce | Time | Bus |
+  |---|---|---|
+  | default (SHM) | 89.7 ms | 2.01 GB/s |
+  | `NCCL_P2P_LEVEL=PHB` or `SYS` (P2P) | **82.1 ms** | 2.20 GB/s |
+  | P2P with `NCCL_SHM_DISABLE=1` | 82.3 ms | 2.19 GB/s |
+  | 4 channels, P2P / SHM | 86.0 / 84.9 ms | 2.10 / 2.12 GB/s |
+  | `NCCL_P2P_DISABLE=1` (SHM) | 89.3 ms | 2.02 GB/s |
+
+  All exact. But in ComfyUI with `overlap_comm` (E01C1, one render each, output bit-identical) P2P made stage 2
+  slower, 185.6 → 194.3 s (+4.7%), and stage 1 1.6% faster. P2P/direct pointer has NCCL's kernels write across
+  PCIe themselves, so they hold SMs longer and get in the way of the overlapped GEMMs (inferred, not profiled).
+  Left at the default.
+
 ## MiniMax H3 (fp8_scaled DiT + 4-step turbo LoRA, 768×1344, 124 frames, 4 steps res_multistep)
 
 - **Tokens:** ~38400 per step.
@@ -304,6 +353,11 @@ its own VAE, and Ray's memory monitor killed a worker at 95% of 62.5 GB.
 
 - **Overlapping H3's all-reduce with the next chunk's compute** on side streams: 2.70 → 2.60 s per block, ~4%. NCCL's
   kernels compete with the GEMMs for SMs and memory bandwidth.
+- **CUDA graphs for the LTX TP blocks on two cards:** a stage-1 block replays at 302.7 ms against 302.9 eager
+  (bit-identical); the GPUs are idle only 0.3% of a block, so the 4-card launch overhead does not carry over.
+  Stage-1 all-reduce overlap gained ~1% (299.5 → 296.2 ms). Details and the opt-in `replicate_a2v` / lossy
+  `reduce8` byte cuts are on branch `claude/lucid-austin-4162a3`, not merged.
+- **Forcing NCCL P2P on two cards behind the chipset:** see "Two cards" above; +4.7% stage 2 with `overlap_comm`.
 - **Pinned host staging for the shard build:** no gain, because the host link is the limit either way.
 - **Keeping the shards in host RAM between clips:** the copy back is the same link-bound ~6–7 s, and H3 has no RAM to
   spare for it.
