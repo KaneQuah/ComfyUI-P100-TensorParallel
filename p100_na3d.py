@@ -1,0 +1,159 @@
+"""Fused fp32 3-D neighborhood attention for Pascal (sm_60): kernels/p100_na3d.cubin through the CUDA driver API.
+
+comfy_kitchen's fused na3d needs sm_80 and fp16/bf16, so LTX-2.5's video VAE decoder (fp32 on a P100) runs na3d
+through comfy_kitchen's eager path: masked SDPA over each query tile's whole key region, 3.7-9.8x the window's keys.
+kernels/p100_na3d.cu computes the windows only (64-query blocks, warps skip key chunks outside their rows' windows),
+with NATTEN's semantics (window of exactly kernel_size, shifted inward at borders, causal axes take the
+min(i + 1, k) previous positions, dilation 1).
+
+    na3d(q, k, v, kernel_size, is_causal=None, scale=None)   # (B, T, H, W, NH, HD) tensors, like comfy_kitchen.na3d
+    with use_p100_na3d(): ...                                # comfy_kitchen.na3d -> this, for sm < 80 fp32 calls
+
+Anything the kernel does not take (head dim != 64, not fp32, not CUDA, sm >= 80, no cubin) goes to the original.
+Build the cubin with kernels/build.sh.  tests/gpu_test_na3d.py checks it against the eager na3d.
+"""
+import contextlib
+import ctypes
+import functools
+import itertools
+import logging
+import os
+import threading
+
+import torch
+
+_CUBIN = os.environ.get("P100_NA3D_CUBIN") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "kernels",
+                                                            "p100_na3d.cubin")
+_ST = {"cu": None, "fns": {}, "off": False}
+_LOCK = threading.Lock()
+_MQ = 64        # queries per CTA (MQ in the .cu)
+
+
+class _Params(ctypes.Structure):
+    _fields_ = ([(n, ctypes.c_void_p) for n in ("q", "k", "v", "o")]
+                + [(n, ctypes.c_longlong) for n in ("sb", "st", "sh", "sw", "sn")]
+                + [(n, ctypes.c_int) for n in ("B", "T", "H", "W", "NH", "KT", "KH", "KW", "CT", "CH", "CW",
+                                               "QT", "QH", "QW", "nbt", "nbh", "nbw")]
+                + [("scale_log2", ctypes.c_float)])
+
+
+def _fn(dev):
+    fn = _ST["fns"].get(dev.index)
+    if fn is not None or _ST["off"]:
+        return fn
+    with _LOCK:
+        if dev.index in _ST["fns"]:
+            return _ST["fns"][dev.index]
+        try:
+            cu = _ST["cu"]
+            if cu is None:
+                cu = ctypes.CDLL("libcuda.so.1")
+                cu.cuLaunchKernel.argtypes = [ctypes.c_void_p] + [ctypes.c_uint] * 7 + [ctypes.c_void_p] * 3
+                cu.cuModuleLoad.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+                cu.cuModuleGetFunction.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_char_p]
+                _ST["cu"] = cu
+            with torch.cuda.device(dev):
+                torch.cuda.synchronize()          # makes torch's primary context current on this thread
+                mod, fn = ctypes.c_void_p(), ctypes.c_void_p()
+                r = cu.cuModuleLoad(ctypes.byref(mod), _CUBIN.encode()) or \
+                    cu.cuModuleGetFunction(ctypes.byref(fn), mod, b"na3d_f32")
+            if r:
+                raise RuntimeError(f"CUresult {r} loading {_CUBIN}")
+            _ST["fns"][dev.index] = fn
+            return fn
+        except (OSError, RuntimeError) as e:
+            logging.warning("p100_na3d: kernel unavailable (%s); using comfy_kitchen.na3d (build it with "
+                            "kernels/build.sh)", e)
+            _ST["off"] = True
+            return None
+
+
+def _window(i, length, k, causal):
+    if causal:
+        s = max(0, i - k + 1)
+        return s, i + 1
+    s = min(max(i - k // 2, 0), length - k)
+    return s, s + k
+
+
+@functools.lru_cache(maxsize=256)
+def _block(dims, kernels, causal):
+    """Query block (QT, QH, QW), <= 64 queries, minimizing the keys all CTAs stream: per axis the sum over blocks of
+    the region length, multiplied over the axes (every CTA streams its region for 64 rows)."""
+    def axis_cost(length, k, c, q):
+        tot = 0
+        for a in range(0, length, q):
+            tot += _window(min(a + q, length) - 1, length, k, c)[1] - _window(a, length, k, c)[0]
+        return tot
+    best = None
+    for qt, qh, qw in itertools.product(*[[q for q in (1, 2, 4, 8, 16, 32, 64) if q <= max(1, d)] for d in dims]):
+        if qt * qh * qw > _MQ:
+            continue
+        cost = 1
+        for d, k, c, q in zip(dims, kernels, causal, (qt, qh, qw)):
+            cost *= axis_cost(d, k, c, q)
+        if best is None or cost < best[0]:
+            best = (cost, (qt, qh, qw))
+    return best[1]
+
+
+def supported(q, k, v):
+    return (q.is_cuda and q.dtype == k.dtype == v.dtype == torch.float32 and q.dim() == 6 and q.shape[-1] == 64
+            and k.shape == q.shape == v.shape and k.device == q.device == v.device)
+
+
+def na3d(q, k, v, kernel_size, is_causal=None, scale=None, _fallback=None):
+    """comfy_kitchen.na3d on (B, T, H, W, NH, 64) fp32 CUDA tensors through kernels/p100_na3d.cubin."""
+    fn = _fn(q.device) if supported(q, k, v) else None
+    if fn is None:
+        if _fallback is None:
+            import comfy_kitchen
+            _fallback = comfy_kitchen.na3d
+        return _fallback(q, k, v, kernel_size, is_causal, scale)
+    b, t, h, w, nh, hd = q.shape
+    dims = (t, h, w)
+    causal = (False, False, False) if is_causal is None else tuple(bool(c) for c in is_causal)
+    kernels = tuple(int(k_) if c else min(int(k_), d) for k_, c, d in zip(kernel_size, causal, dims))
+    if scale is None:
+        scale = hd ** -0.5
+    q, k, v = (x if x.is_contiguous() else x.contiguous() for x in (q, k, v))
+    out = torch.empty_like(q)
+    if out.numel() == 0:
+        return out
+    qt, qh, qw = _block(dims, kernels, causal)
+    nb = [-(-d // qd) for d, qd in zip(dims, (qt, qh, qw))]
+    st = q.stride()
+    prm = _Params(q.data_ptr(), k.data_ptr(), v.data_ptr(), out.data_ptr(), st[0], st[1], st[2], st[3], st[4],
+                  b, t, h, w, nh, *kernels, *[int(c) for c in causal], qt, qh, qw, *nb,
+                  float(scale) * 1.4426950408889634)
+    args = (ctypes.c_void_p * 1)(ctypes.cast(ctypes.byref(prm), ctypes.c_void_p))
+    grid = nb[0] * nb[1] * nb[2] * nh * b
+    r = _ST["cu"].cuLaunchKernel(fn, grid, 1, 1, 256, 1, 1, 0, torch.cuda.current_stream(q.device).cuda_stream,
+                                 args, None)
+    if r:
+        raise RuntimeError(f"na3d_f32 launch returned CUresult {r}")
+    return out
+
+
+@contextlib.contextmanager
+def use_p100_na3d(enable=True):
+    """comfy_kitchen.na3d -> na3d for the block on cards below sm_80 (fp32 calls; the rest go to the original)."""
+    try:
+        import comfy_kitchen
+    except ImportError:
+        comfy_kitchen = None
+    if not enable or comfy_kitchen is None or not hasattr(comfy_kitchen, "na3d"):
+        yield
+        return
+    orig = comfy_kitchen.na3d
+
+    def patched(q, k, v, kernel_size, is_causal=None, scale=None):
+        if q.is_cuda and torch.cuda.get_device_capability(q.device)[0] < 8:
+            return na3d(q, k, v, kernel_size, is_causal, scale, _fallback=orig)
+        return orig(q, k, v, kernel_size, is_causal, scale)
+
+    comfy_kitchen.na3d = patched
+    try:
+        yield
+    finally:
+        comfy_kitchen.na3d = orig

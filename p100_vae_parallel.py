@@ -400,6 +400,8 @@ class VAEDecodeTiledMultiGPU:
         }, "optional": {
             "na_tile_budget": ("INT", {"default": 0, "min": 0, "max": 30, "tooltip":
                 "log2 of comfy_kitchen's eager na3d tile budget (0 = leave it; 22 = 1.7x faster LTX-2.5 decode on Pascal)"}),
+            "p100_na3d": ("BOOLEAN", {"default": False, "tooltip":
+                "LTX-2.5: run the decoder's fp32 neighborhood attention through kernels/p100_na3d.cubin on sm < 80"}),
         }}
 
     RETURN_TYPES = ("IMAGE",)
@@ -407,8 +409,10 @@ class VAEDecodeTiledMultiGPU:
     CATEGORY = "latent"
     DESCRIPTION = "VAEDecodeTiled with the tiles decoded on several GPUs at once (same tiles, same blend)."
 
-    def decode(self, vae, samples, tile_size, overlap, temporal_size, temporal_overlap, devices, na_tile_budget=0):
-        with _na_budget(na_tile_budget):
+    def decode(self, vae, samples, tile_size, overlap, temporal_size, temporal_overlap, devices, na_tile_budget=0,
+               p100_na3d=False):
+        _na = sys.modules.get("p100_na3d")
+        with _na_budget(na_tile_budget), (_na.use_p100_na3d(p100_na3d) if _na is not None else contextlib.nullcontext()):
             return self._decode(vae, samples, tile_size, overlap, temporal_size, temporal_overlap, devices)
 
     def _decode(self, vae, samples, tile_size, overlap, temporal_size, temporal_overlap, devices):

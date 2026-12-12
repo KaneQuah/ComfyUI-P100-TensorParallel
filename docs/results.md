@@ -105,6 +105,29 @@ These are text-to-video runs of the same two-stage graph with `devices=cuda:0,cu
     ~1.1 h of 10.75 h. The remaining 3.7x is the next lever: a direct na3d kernel for sm_60 (fp32, or 16F GEMMs like
     the DiT attention) would compute only the 1331-key window, ~2-3 s instead of ~13 s per tile.
 
+- **Fused neighborhood attention (`VAEDecodeTiledMultiGPU(p100_na3d=True)`, kernels/p100_na3d.cu).** LTX-2.5's
+  decoder is a neighborhood-attention transformer. Below sm_80, comfy_kitchen runs its fp32 `na3d` as masked SDPA
+  over each query tile's whole key region: 9.8x the 1331-key window per query at its default tile budget, 3.7x at
+  2^22 (`na_tile_budget=22`). The kernel streams only the region of a 64-query block through shared memory, with an
+  fp32 online softmax, and each warp skips key chunks outside its rows' windows. It keeps exact NATTEN semantics,
+  causal axes included; anything else (not fp32, head dim != 64, sm >= 80, no cubin) goes to comfy_kitchen.
+
+  | | Eager, default budget | Eager, 2^22 | p100_na3d |
+  |---|---|---|---|
+  | Hot call `(1,129,96,96,4,64)`, k 11^3, one card | 3.34 s | 1.70 s | 0.68 s (2.4 useful TFLOPS) |
+  | One 384 px / 128-frame tile, one card | 34.5 s | 20.1 s | 11.8 s |
+  | 193-frame 704x1280 clip, 16 tiles, 2 cards | 189.9 s | 125.5 s | 75.2 s |
+
+  - Accuracy: `tests/gpu_test_na3d.py` compares 13 cases with the eager `na3d` (the 5 decoder shapes; clamped,
+    odd and even kernels; causal axes; B = 2). Max abs error 4.8e-6, rel <= 4.8e-7. Against fp64 the kernel's
+    error matches eager's (6.2e-6 vs 6.5e-6). A whole tile is 141.4 dB from eager at the default budget, and
+    141.4 dB from eager at 2^22. The clip is 141.7 dB from eager at 2^22 (max diff 2.7e-6), measured in the same run where eager took 128.6 s.
+  - Peak memory per tile is 10.1 GiB, against 11.6 GiB for eager at 2^22.
+  - With both cards busy the hot call takes 0.84 s for 121 frames, about 1.3x its one-card speed per frame. 96 hot
+    calls make up ~81 s of GPU time, about 40 s of the clip's 75 s wall time.
+  - It misses the 0.5 s target: the per-thread tile for Q K^T is 4x2, so the inner loop issues one shared load per
+    4 FMAs. A wider tile, and launching the blocks in cache-friendly order, are the next things to try.
+
 - **Batching two clips (B=2) was not pursued.** Sampling and decode are compute-bound and make up ~90% of a clip;
   the fixed costs that batching would share (text encode, shard build, loads) are 30–90 s of 600–800 s. The 16F
   attention fast path is also batch-1 only.

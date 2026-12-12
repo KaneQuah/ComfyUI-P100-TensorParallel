@@ -30,7 +30,7 @@ measurements, including a head-to-head with Raylight).
 |---|---|
 | `LTXAVTensorParallel` | Splits all 48 LTX-2.x audio-video blocks over N cards by attention heads and FFN columns. Shards are read straight from the Q8_0 GGUF. |
 | `MiniMaxH3TensorParallel` | Splits all 50 MiniMax H3 blocks the same way. fp8 shards come from the safetensors file, and a plain LoRA is sliced along. |
-| `VAEDecodeTiledMultiGPU` | `VAEDecodeTiled`, with the same tiles decoded on several cards and blended by ComfyUI's own code. |
+| `VAEDecodeTiledMultiGPU` | `VAEDecodeTiled`, with the same tiles decoded on several cards and blended by ComfyUI's own code. `p100_na3d=True` runs LTX-2.5's fp32 neighborhood attention through a fused Pascal kernel, so a 193-frame clip decodes in 75 s instead of 190 s on 2 cards. |
 | `VAEDecodeMultiGPU` | `VAEDecode`, with MiniMax H3's temporal chunks decoded on several cards. |
 | `MiniMaxH3P100Precision` | H3 on one Pascal card: fp32 residual stream, cuBLAS 16F attention and qkv/fc1, chunked MLP. |
 | `P100GemmAttention` | Any model's unmasked attention as cuBLAS COMPUTE_16F GEMMs (used for LTX). |
@@ -109,7 +109,8 @@ pip install -r ComfyUI-P100-TensorParallel/requirements.txt
 ```
 
 The row-softmax kernel is optional. It needs `nvcc` with sm_60 support (CUDA 12.x). Without it, H3 attention uses
-`torch.softmax`: same output, about 8% slower per H3 clip.
+`torch.softmax`: same output, about 8% slower per H3 clip. The same script builds the neighborhood-attention kernel
+behind `p100_na3d=True`. Without it, that option falls back to comfy_kitchen's own `na3d`.
 
 ```bash
 ComfyUI-P100-TensorParallel/kernels/build.sh
@@ -172,6 +173,7 @@ GPU tests need the real weights, plus a video for the decode tests. Each script'
 - `tests/gpu_test_vae_tiled.py` and `tests/gpu_test_vae_h3.py`: the multi-GPU decode must be bit-identical to the
   one-card decode.
 - `tests/gpu_test_softmax_rows.py`: the kernel must be bit-identical to `torch.softmax`.
+- `tests/gpu_test_na3d.py`: the fused neighborhood-attention kernel against comfy_kitchen's eager `na3d`, and its speed.
 
 Benchmarks: `bench/bench_comm.py` (P2P correctness and bandwidth, NCCL all-reduce) and `bench/bench_attn.py`
 (16F GEMM attention and linears against SDPA on one card).
