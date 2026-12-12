@@ -281,6 +281,7 @@ class LTXTensorParallel:
         self.release_mode = release
         self.ff_chunk_tokens = max(0, int(ff_chunk_tokens))   # 0: whole FFN at once; else rows per chunk past that
         self.overlap_comm = bool(overlap_comm)
+        self._ov_now = False          # this forward overlaps: overlap_comm and its pass is longer than one chunk
         self._cs = None               # overlap_comm: one comm stream per card; every NCCL call then goes through it
         self.block_ids = list(blocks) if blocks is not None else list(range(spec["nblocks"]))
         self.keep_model = keep_model
@@ -427,6 +428,11 @@ class LTXTensorParallel:
         vx0, ax0 = args["img"]
         if vx0.device != self.devs[0]:
             raise ValueError(f"p100_ltx_tp: the model runs on {vx0.device}, the first TP device must match")
+        # overlap only pays when a pass splits into several chunks: in one-chunk passes (stage 1) the comm-stream
+        # hops alone made a block 3% slower.  Every NCCL call of the previous forward is joined, so switching is safe
+        c_ff = self.ff_chunk_tokens or OVERLAP_ROWS
+        c_att = self.P.GEMM_MQ if self.P is not None else c_ff
+        self._ov_now = self.overlap_comm and vx0.shape[1] > min(c_ff, c_att)
         vxs = [vx0.contiguous()] + [torch.empty_like(vx0, device=d) for d in self.devs[1:]]
         axs = [ax0.contiguous()] + [torch.empty_like(ax0, device=d) for d in self.devs[1:]]
         self._sync_comm(self.comm.broadcast, vxs)
@@ -494,7 +500,7 @@ class LTXTensorParallel:
 
     # ---------- communication ----------
     def _comm_streams(self):
-        if not self.overlap_comm or self.devs[0].type != "cuda":
+        if not self._ov_now or self.devs[0].type != "cuda":
             return None
         if self._cs is None:
             self._cs = [torch.cuda.Stream(d) for d in self.devs]
@@ -514,7 +520,7 @@ class LTXTensorParallel:
 
     def _join_comm(self):
         """Make each card's current stream wait for everything queued on its comm stream."""
-        if self._cs is not None and self.overlap_comm:
+        if self._cs is not None and self._ov_now:
             for k, d in enumerate(self.devs):
                 torch.cuda.current_stream(d).wait_stream(self._cs[k])
 
@@ -589,7 +595,7 @@ class LTXTensorParallel:
                     outs.append(o)
                     gens.append(None)
         qs = ks = vs = ss = None
-        if self.overlap_comm and all(g is not None for g in gens):
+        if self._ov_now and all(g is not None for g in gens):
             return self._attn_out_overlapped(i, name, xs, outs, gens, hl, dh)
         live = [k for k, g in enumerate(gens) if g is not None]
         while live:                    # round-robin: one query chunk per card per turn keeps all cards fed
@@ -669,7 +675,7 @@ class LTXTensorParallel:
     def _ff(self, i, name, xs):
         """FFN split by columns.  With ff_chunk_tokens set and more tokens than that, the up/gelu/down runs on row
         chunks of at most ff_chunk_tokens, so the [tokens, inner/n] hidden never exists whole (long stage-2 clips)."""
-        if self.overlap_comm and xs[0].shape[0] == 1:
+        if self._ov_now and xs[0].shape[0] == 1:
             return self._ff_overlapped(i, name, xs)
         sd = self.shards[i]
         parts, bias = [], []

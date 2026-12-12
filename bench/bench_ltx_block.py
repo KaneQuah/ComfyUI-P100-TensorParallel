@@ -30,6 +30,7 @@ ap.add_argument("frames", nargs="?", type=int, default=193)
 ap.add_argument("devices", nargs="?", default="cuda:0,cuda:1")
 ap.add_argument("--ffc", type=int, default=8192)
 ap.add_argument("--iters", type=int, default=3)
+ap.add_argument("--stage1", action="store_true", help="stage-1 shapes (352x640: 220 video tokens per latent frame)")
 ap.add_argument("--no-profile", action="store_true")
 ap.add_argument("--overlap", action="store_true", help="overlap_comm=True (wall time and --dump only, no profile)")
 ap.add_argument("--sm-min", type=int, default=0, help="override p100_h3_precision._SM_MIN (24512 = the old gate)")
@@ -49,7 +50,7 @@ from comfy.ldm.lightricks import model as ltxm  # noqa: E402
 import p100_ltx_tp as tpm  # noqa: E402
 
 VD, AD, VH, AH, VDH, ADH, TT = 4096, 2048, 32, 32, 128, 64, 1024
-PPF = 22 * 40
+PPF = 11 * 20 if A.stage1 else 22 * 40
 FR = (A.frames - 1) // 8 + 1
 S, SA = FR * PPF, round(A.frames / 24 * 25)
 DEVS = A.devices.split(",")

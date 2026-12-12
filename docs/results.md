@@ -144,7 +144,13 @@ These are text-to-video runs of the same two-stage graph with `devices=cuda:0,cu
     audio→video cross-attentions have only the gate and out projection (~8 ms per 9600 rows) to hide a ~39 ms
     chunk behind, and every sub-layer's last chunk is exposed.
   - FFN chunks of 4096 or 5504 instead of 8192: 1295 / 1297 ms, no better.
-  - Stage 1 (5500–6820 tokens) is one query chunk and one FFN chunk, so nothing overlaps there.
+  - Stage 1 (5500–6820 tokens) is one query chunk and one FFN chunk, so nothing overlaps there, and the
+    comm-stream hops alone made its block 3% slower (303 → 312 ms). So a forward overlaps only when its pass is
+    longer than one chunk; stage 1 then runs the old path (303 ms both ways).
+  - **In ComfyUI** (E01C1, 193 frames, the run's graph plus `overlap_comm`, a private server on this branch): stage 2
+    66.0 → 60.9 s/step, 200.6 → 185.0 s for the sampler node. That render had the 3% stage-1 loss above
+    (14.2 → 14.8 s/step), since fixed and re-measured only in the bench. All 193 decoded frames and the audio are
+    identical to the render without it; the two mp4s differ only in the embedded graph (`"overlap_comm": true`).
   - Not measured on four cards, where the H3 result above suggests little gain.
 
 ## MiniMax H3 (fp8_scaled DiT + 4-step turbo LoRA, 768×1344, 124 frames, 4 steps res_multistep)
