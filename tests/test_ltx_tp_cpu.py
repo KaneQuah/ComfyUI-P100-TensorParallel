@@ -91,21 +91,24 @@ def main():
     spec = tpm.spec_from_model(dm)
     print("spec", spec)
     ok = True
-    cases = ((False, {}, 0), (True, {}, 0), (False, {"a2v_cross_attn": False, "v2a_cross_attn": False}, 0),
-             (False, {}, 7))   # ff_chunk_tokens=7: uneven row chunks of the video FFN
-    for mask, opts, ffc in cases:
+    cases = ((False, {}, 0, False), (True, {}, 0, False),
+             (False, {"a2v_cross_attn": False, "v2a_cross_attn": False}, 0, False),
+             (False, {}, 7, False),   # ff_chunk_tokens=7: uneven row chunks of the video FFN
+             (False, {}, 7, True))    # overlap_comm: the FFN's chunked all-reduce into one buffer (synchronous on CPU)
+    for mask, opts, ffc, ov in cases:
         a = inputs(mask)
         a["transformer_options"] = dict(opts)
         ref = stock(blk, a)
         tp = tpm.LTXTensorParallel(tpm.StateDictSource({0: blk.state_dict()}), ["cpu"] * 4, spec, attention="sdpa",
-                                   linear16="off", reduce16=False, blocks=[0], comm=tpm.CpuComm(), ff_chunk_tokens=ffc)
+                                   linear16="off", reduce16=False, blocks=[0], comm=tpm.CpuComm(), ff_chunk_tokens=ffc,
+                                   overlap_comm=ov)
         b = {**a, "img": (a["img"][0].clone(), a["img"][1].clone())}
         out = tp.block(0, b, {"original_block": None}, blk)["img"]
         rv, ra = rel(out[0], ref[0]), rel(out[1], ref[1])
         moved = rel(ref[0], a["img"][0])
         good = rv < 1e-5 and ra < 1e-5
         ok &= good
-        print(f"mask={mask} opts={opts} ff_chunk_tokens={ffc}: video rel err {rv:.2e}  audio {ra:.2e}  (block changed video by {moved:.2f})"
+        print(f"mask={mask} opts={opts} ff_chunk_tokens={ffc} overlap_comm={ov}: video rel err {rv:.2e}  audio {ra:.2e}  (block changed video by {moved:.2f})"
               f"  {'ok' if good else 'FAIL'}")
         tp.release()
     print("PASS" if ok else "FAIL")

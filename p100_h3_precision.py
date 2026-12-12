@@ -95,13 +95,15 @@ def _gemm(ta, tb, m, n, k, alpha, a, lda, sa, b, ldb, sb, c, ldc, sc, batch, c16
 # ---- row softmax: p100_softmax_rows.cubin through the CUDA driver API, on torch's context and stream ----
 # Built from kernels/p100_softmax_rows.cu by kernels/build.sh (no fast-math, like torch):
 #   nvcc -arch=sm_60 -cubin -O3 -DHYBRID -DMINB=2 -DFASTDIV -o p100_softmax_rows.cubin p100_softmax_rows.cu
-# It copies cunn_SoftMaxForward, the kernel torch.softmax uses for fp16 rows of >= 24512 keys (shorter rows fit
-# torch's shared-memory kernel, which sums in another order), so it only takes those rows.
+# It copies cunn_SoftMaxForward, the kernel torch.softmax uses for fp16 rows of >= 24512 keys, so there it is
+# bit-identical to torch.  Rows of 16384..24511 keys fit torch's shared-memory kernel, which sums in another order:
+# the cubin takes them too (LTX stage 2 on two cards: 22000 / 27280 keys), 1.25-1.32x faster with the same error
+# against an fp32 softmax but not bit-identical to torch.  Below 16384 torch's kernel is as fast or faster.
 _SM_CUBIN = os.environ.get("P100_SOFTMAX_CUBIN") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "kernels",
                                                                   "p100_softmax_rows.cubin")
 _SM = {"cu": None, "fns": {}, "off": False}
 _SM_LOCK = threading.Lock()
-_SM_MIN, _SM_MAX = 24512, 40960   # torch's three-pass kernel from 24512; the cubin holds rows below 5 x 8192
+_SM_MIN, _SM_MAX = 16384, 40960   # the cubin wins from 16384 keys (see above) and holds rows below 5 x 8192
 
 
 def _row_softmax_fn(dev):
@@ -136,8 +138,9 @@ def _row_softmax_fn(dev):
 
 
 def softmax_(x):
-    """softmax over the last dim of x, in place, bit-identical to torch.softmax: p100_softmax_rows.cubin for the
-    fp16 rows torch sends to its three-pass kernel (H3's 38400 keys: 1.9x), torch.softmax(out=x) for the rest."""
+    """softmax over the last dim of x, in place: p100_softmax_rows.cubin for fp16 rows of 16384..40959 keys (bit-identical
+    to torch.softmax from 24512, e.g. H3's 38400 keys: 1.9x; same rounding error below that), torch.softmax(out=x)
+    for the rest."""
     n = x.shape[-1]
     if _SM_MIN <= n < _SM_MAX and n % 8 == 0 and x.dtype == torch.float16 and x.is_cuda and x.is_contiguous() \
             and x.data_ptr() % 16 == 0:

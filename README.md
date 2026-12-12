@@ -144,6 +144,9 @@ Replace the image, prompt and model file names with yours. Notes:
 - **`na_tile_budget`** on `VAEDecodeTiledMultiGPU` (default 0, off) sets comfy_kitchen's eager neighborhood-attention
   tile budget to 2^n for the decode. 22 makes the LTX-2.5 decode 1.5x faster on Pascal with the same output to fp32
   rounding (see `docs/results.md`).
+- **`overlap_comm`** on the LTX node (default off) all-reduces the attention out projections and the FFN down
+  projection in row chunks on a second CUDA stream while the next chunk computes. Outputs are bit-identical. On two
+  cards behind the chipset it makes a stage-2 block 8% faster; stage 1 is too short to gain.
 - **`linear16="auto"`** on the LTX node means 16F linears. If ComfyUI was started through
   `tools/launch_comfyui.py`, it instead follows that launcher's mode file, so the rest of the DiT and the split
   blocks always agree. The launcher installs `tools/ltx_fp16_hook.py`, the one-card 16F path for LTX's other

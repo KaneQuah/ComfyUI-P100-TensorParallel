@@ -105,6 +105,8 @@ capability ≥ 7, so on a P100 every fp16 matmul runs `COMPUTE_32F`, at or below
 - **Row softmax.** `torch.softmax` sends fp16 rows of ≥ 24512 keys to a three-pass global-memory kernel.
   `kernels/p100_softmax_rows.cu` keeps the row on chip (registers plus 27 KB of shared memory) and repeats torch's
   arithmetic in torch's order, so the output is bit-identical.
+  - It also takes rows of 16384–24511 keys (LTX stage 2 on two cards: 22000), which torch runs in its
+    shared-memory kernel: 1.3× faster there, same error against an fp32 softmax, but not bit-identical to torch.
   - Same element-to-thread map, per-thread fp32 sums, warp/block reduction tree and `expf`.
   - `x/sum` is computed with a correctly rounded reciprocal plus Markstein's correction.
 - **Reduce in fp16 (LTX).** The partials of 16F linears are all-reduced in fp16: one card's GEMM already accumulates

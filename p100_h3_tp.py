@@ -172,7 +172,7 @@ def _attn_chunks(q, k, v, out):
             g = min(hg, h - h0)
             P._gemm(1, 0, n, m, d, 1.0, k.data_ptr() + h0 * sk * e, tk, sk,
                     q.data_ptr() + (q0 * tq + h0 * sq) * e, tq, sq, sc.data_ptr(), n, m * n, g)
-            p = P.softmax_(sc[:g * m * n].view(g, m, n))   # in place, bit-identical to torch.softmax
+            p = P.softmax_(sc[:g * m * n].view(g, m, n))   # in place (bit-identical to torch.softmax from 24512 keys)
             for j in range(g):
                 hd, pp = h0 + j, p.data_ptr() + j * m * n * e
                 if nc:
