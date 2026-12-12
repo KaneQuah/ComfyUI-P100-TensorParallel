@@ -357,6 +357,7 @@ its own VAE, and Ray's memory monitor killed a worker at 95% of 62.5 GB.
   (bit-identical); the GPUs are idle only 0.3% of a block, so the 4-card launch overhead does not carry over.
   Stage-1 all-reduce overlap gained ~1% (299.5 → 296.2 ms). Details and the opt-in `replicate_a2v` / lossy
   `reduce8` byte cuts are on branch `claude/lucid-austin-4162a3`, not merged.
+- **`replicate_a2v` (a2v cross attention whole on every card):** ported onto main and tested, then removed. Stage 2 1283 → 1239 ms per block, but only ~2% per 8 s clip (446.5 → 438.3 s), and it needs ~1 GiB more per card, so a 10 s clip runs out of memory in stage 2. Code kept on local branch `backup/replicate-a2v`.
 - **Forcing NCCL P2P on two cards behind the chipset:** see "Two cards" above; +4.7% stage 2 with `overlap_comm`.
 - **Pinned host staging for the shard build:** no gain, because the host link is the limit either way.
 - **Keeping the shards in host RAM between clips:** the copy back is the same link-bound ~6–7 s, and H3 has no RAM to
