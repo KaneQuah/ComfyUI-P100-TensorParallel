@@ -1,11 +1,13 @@
 # ComfyUI-P100-TensorParallel
 
 ComfyUI custom nodes that run the **LTX-2.5** and **MiniMax H3** video DiTs on several 16 GB Pascal cards at once
-(Tesla P100, sm_60). Each card holds a quarter of every transformer block and computes that quarter, Megatron-style.
-The VAE decode is spread over the same cards. Pascal-specific fp16 GEMM paths make up for the missing bf16 and
-flash-attention kernels.
+(Tesla P100, sm_60). Each card holds its share of every transformer block (a quarter on four cards, half on two) and
+computes that share, Megatron-style. The VAE decode is spread over the same cards. Pascal-specific fp16 GEMM paths
+make up for the missing bf16 and flash-attention kernels.
 
-Measured on 4× Tesla P100 16 GB. Times are end to end per clip: text encode, model load, sampling, decode.
+Measured on Tesla P100 16 GB cards. Times are end to end per clip: text encode, model load, sampling, decode.
+
+**Four cards:**
 
 | | best one-card path | four cards, these nodes |
 |---|---|---|
@@ -15,6 +17,26 @@ Measured on 4× Tesla P100 16 GB. Times are end to end per clip: text encode, mo
 "One-card path" means one card computes while a second card's memory holds part of the weights (DisTorch). It already
 uses this repo's fp16 attention and linears. Stock ComfyUI is slower still, and stock H3 runs out of memory at this
 size (forced to fp16, it decodes black).
+
+**Two cards** (one on x16, one on x4 behind the chipset), LTX-2.5 text-to-video at 704×1280 with audio, two stages
+(8 + 3 steps):
+
+| | first two-card run | now |
+|---|---|---|
+| 8 s clip, 193 frames | 588 s | **447 s** (−24%) |
+| 10 s clip, 241 frames | 801 s | **558 s** (−30%) |
+
+The first-run times include a cold model load (28 s and 85 s); per stage the gain is 24–25% per clip.
+
+- **Decode 2.6× faster:** a fused fp32 neighborhood-attention kernel for sm_60 (`p100_na3d`) replaces comfy_kitchen's
+  eager fallback, 195 → 77 s on the 8 s clip.
+- **Stage 2 ~9% faster:** `overlap_comm` hides the all-reduces behind the next chunk's compute, and the row-softmax
+  kernel now takes 16384+ key rows.
+- A 63-clip batch went from 10.75 h to ~8.1 h. Same take as before (46–50 dB PSNR, SSIM 0.995). Where the time goes
+  now: stage 2 43%, stage 1 32%, decode 18%, text encode 6%.
+- MiniMax H3 was not measured on two cards.
+
+Across both setups:
 
 - **Same take as one card.** The split changes summation order, not the math. The LTX blocks are 2–5× *closer* to an
   all-fp32 reference than the one-card fp16 path.
@@ -47,8 +69,9 @@ All nodes are opt-in: nothing changes unless a graph uses them.
   followed by one all-reduce.
 - **Everything else is replicated:** norms, adaLN, gates and the residual adds run on every card, in fp32.
   - LTX's q/k RMS norms span all heads, so their sums of squares are all-reduced first (a `[tokens, 1]` tensor).
-- **Each card stores only its quarter**, in the checkpoint's own format (GGUF Q8_0 or fp8), and dequantizes only
-  that quarter per use. That is how a 23.6 GB Q8_0 LTX-2.5 runs on 16 GB cards.
+- **Each card stores only its share**, in the checkpoint's own format (GGUF Q8_0 or fp8), and dequantizes only
+  that share per use. That is how a 23.6 GB Q8_0 LTX-2.5 runs on 16 GB cards: 4.6 GiB of shards per card on four
+  cards, 9.2 GiB on two.
 - **`skip_blocks`:** the sampler gets a copy of the model without its blocks, so the loader never moves ~18 GB it
   will not use.
 - **Pascal fp16:** torch only uses cuBLAS `COMPUTE_16F` on compute capability ≥ 7, so on a P100 every fp16 matmul
@@ -87,9 +110,11 @@ What this repo adds:
   - Python 3.12
   - [ComfyUI-GGUF](https://github.com/city96/ComfyUI-GGUF) `6ea2651`
   - [ComfyUI-MultiGPU](https://github.com/pollockjj/ComfyUI-MultiGPU) `37a73fe`
-- **Cards:** identical cards in one machine, ideally with working peer-to-peer access. Run `bench/bench_comm.py`
-  first: some PCIe-switch / IOMMU setups corrupt P2P copies silently, and the result is black clips.
-  - Only four cards were measured.
+- **Cards:** identical cards in one machine, ideally with working peer-to-peer access. A card behind the chipset
+  works: NCCL then stages through host memory (~2 GB/s all-reduce on the two-card machine), and forcing P2P with
+  `NCCL_P2P_LEVEL` made it slower, not faster. Run `bench/bench_comm.py` first: some PCIe-switch / IOMMU setups
+  corrupt P2P copies silently, and the result is black clips.
+  - Four and two cards were measured.
   - Other counts must divide the head and FFN sizes (LTX 32 heads; H3 56 heads, FFN 14336). The nodes check this.
 - **Models** (not included; each has its own licence; read it before use):
   - **LTX-2.5:** the distilled Q8_0 GGUF. The shard reader supports Q8_0, F16 and F32 tensors.
@@ -131,6 +156,16 @@ canvas.
 - [examples/minimax_h3_i2v_4gpu_api.json](examples/minimax_h3_i2v_4gpu_api.json): image-to-video.
   - UNET loader keeps 1 GB on `cuda:0`, then the turbo LoRA → `MiniMaxH3TensorParallel`.
   - Qwen3-VL text encoder split over `cuda:2`/`cuda:3`, fp16 VAE, decode with `VAEDecodeMultiGPU`.
+
+- [examples/ltx25_t2v_2gpu_api.json](examples/ltx25_t2v_2gpu_api.json): text-to-video on two cards, 8 s with audio.
+  This is the graph behind the two-card numbers above.
+  - `devices=cuda:0,cuda:1` on `LTXAVTensorParallel` and `VAEDecodeTiledMultiGPU`.
+  - Gemma (bf16, ~26 GB) split by DisTorch: 12 GB on each card, the rest on the CPU. It runs before the shards are
+    built.
+  - fp32 VAE on `cuda:1`; `overlap_comm`, `p100_na3d` and `ff_chunk_tokens=8192` on.
+  - For 241 frames (10 s) change `length` on `EmptyLTXVLatentVideo` and `frames_number` on
+    `LTXVEmptyLatentAudio`. That peaks at 16.2 GiB on `cuda:0`, so 10 s is the longest clip at this size on two
+    16 GB cards.
 
 Replace the image, prompt and model file names with yours. Notes:
 
@@ -188,8 +223,10 @@ Benchmarks: `bench/bench_comm.py` (P2P correctness and bandwidth, NCCL all-reduc
 - **LTX:** no LoRA on the blocks, and no STG or guide masks with `skip_blocks`. Set it off to get ComfyUI's own block
   for those calls.
 - **H3:** plain LoRA only.
-- **Shard rebuild:** shards are rebuilt for every clip, which takes ~18–20 s including freeing the cards. The host
-  link was the bottleneck here (3.3 GB/s).
+- **Shard rebuild:** shards are rebuilt for every clip, which takes ~18–20 s including freeing the cards (12–20 s
+  on two cards). The host link was the bottleneck here (3.3 GB/s).
+- **Two cards, memory:** a 10 s clip at 704×1280 nearly fills `cuda:0` (16.2 GiB peak); longer clips or options
+  that add per-card memory run out.
 - **Hardware:** only measured on P100s. On Volta and newer, torch already has fast fp16 and flash kernels, so the
   precision parts matter less. The split itself should still apply, but it is untested there.
 
