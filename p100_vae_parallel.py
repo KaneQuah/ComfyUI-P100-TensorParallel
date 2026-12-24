@@ -33,6 +33,9 @@ norms, AdaLN modulate, q/k RMSNorm + RoPE and SiLU x up as fused kernels, q/k/v 
 reads and writes over.  A 384 px / 121-frame tile on a T10: 3.75 -> 2.6-2.9 s, same accuracy as the stock fp16 blocks
 (77.6 dB from the fp32 decode, stock 77.2).  Each tile is still computed the same way on every card, so the
 multi-GPU decode equals the one-card decode with the same option (tests/gpu_test_vae_tiled.py --fp16-fused).
+int8_gemms (with fused_blocks): the blocks' qkv, gate+up and down linears on int8 tensor cores (t10_int8), their
+inputs quantized per token by the fused kernels as they write them; ~0.3 s less per tile, 61.6 dB from the fp32
+decode instead of 82 on a real tile (~0.2 of an 8-bit level RMS, below what the H.264 encode keeps).
 """
 import collections
 import contextlib
@@ -407,8 +410,8 @@ def _na_budget(log2):
         na.NA_SCORE_BUDGET = old
 
 
-def t10_fused(enable):
-    """t10_vae.fused() (loaded on first use), or a no-op."""
+def t10_fused(enable, int8=False):
+    """t10_vae.fused(int8=int8) (loaded on first use), or a no-op."""
     if not enable:
         return contextlib.nullcontext()
     mod = sys.modules.get("t10_vae")
@@ -418,7 +421,7 @@ def t10_fused(enable):
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
         sys.modules["t10_vae"] = mod
-    return mod.fused()
+    return mod.fused(int8=int8)
 
 
 class VAEDecodeTiledMultiGPU:
@@ -442,6 +445,9 @@ class VAEDecodeTiledMultiGPU:
             "fused_blocks": ("BOOLEAN", {"default": False, "tooltip":
                 "LTX-2.5, fp16 VAE on Turing, with p100_na3d: the decoder blocks' norms, RoPE and SiLU as fused "
                 "kernels (kernels/t10_vae.so), ~1.4x faster tiles, same accuracy as stock fp16"}),
+            "int8_gemms": ("BOOLEAN", {"default": False, "tooltip":
+                "with fused_blocks: the decoder blocks' qkv / gate+up / down linears on int8 tensor cores "
+                "(kernels/t10_int8), ~10% faster tiles; 61.6 dB from the fp32 decode instead of 82"}),
         }}
 
     RETURN_TYPES = ("IMAGE",)
@@ -450,10 +456,10 @@ class VAEDecodeTiledMultiGPU:
     DESCRIPTION = "VAEDecodeTiled with the tiles decoded on several GPUs at once (same tiles, same blend)."
 
     def decode(self, vae, samples, tile_size, overlap, temporal_size, temporal_overlap, devices, na_tile_budget=0,
-               p100_na3d=False, fused_blocks=False, tile_size_w=0):
+               p100_na3d=False, fused_blocks=False, tile_size_w=0, int8_gemms=False):
         _na = sys.modules.get("p100_na3d")
         with _na_budget(na_tile_budget), (_na.use_p100_na3d(p100_na3d) if _na is not None else contextlib.nullcontext()), \
-                t10_fused(fused_blocks and p100_na3d):
+                t10_fused(fused_blocks and p100_na3d, int8_gemms):
             return self._decode(vae, samples, tile_size, overlap, temporal_size, temporal_overlap, devices,
                                 tile_size_w or tile_size)
 

@@ -4,12 +4,16 @@
 
 1. Each kernel against an fp64 reference, next to the stock fp16 ops' error on the same inputs:
    rms_mod (with / without the modulate, every channel count of the decoder), qk_rope (against comfy_kitchen's
-   eager rms_rope_ with the decoder's own rope matrices), silu_mul.
+   eager rms_rope_ with the decoder's own rope matrices), silu_mul.  The int8 outputs of rms_mod and silu_mul_q8
+   (int8_gemms) against the fp64 result quantized per row: scales to 1e-5, values within one level.
 2. na3d writing its output over q in a fused qkv buffer = na3d on contiguous copies (bit for bit).
 3. Real decoder blocks (the LTX-2.5 video VAE, ltx-2.5-video-vae-bf16.safetensors), one of each stage, fused fp16
    and stock fp16 against the stock block in fp32 (fp32 na3d kernel): the fused error must stay within 1.5x the
-   stock fp16 error.
-4. One decode tile (latent 16x12x12: 384 px, 121 frames), fused vs stock fp16 vs fp32: PSNR, and the time.
+   stock fp16 error; with int8 GEMMs, within 1e-2 (regression gate; measured 3.8e-4 to 3.3e-3).
+4. One decode tile (latent 16x12x12: 384 px, 121 frames), fused vs stock fp16 vs fp32: PSNR, and the time.  With
+   int8 GEMMs on the random latent: > 47 dB (measured 50.4; a random latent drives the decoder's activations harder
+   than a real one).  LTX_LATENT=<a [1, 128, T, H, W] latent saved with torch.save, T >= 16, H, W >= 12>: also a
+   real tile (its top-left corner): fused > 75 dB, int8 > 58 dB (measured 84.5 and 64.3 on a clip's latent).
 The VAE file: LTX_VAE env var, else <ComfyUI>/models/vae/ltx-2.5-video-vae-bf16.safetensors.
 """
 import copy
@@ -117,6 +121,36 @@ t10_vae.silu_mul_(gg, ut)
 e, es = rel(gg, ref), rel(stock, ref)
 check(e < 1e-3 and e <= 1.05 * es, f"silu_mul: rel {e:.2e} (stock fp16 ops {es:.2e})")
 
+
+
+def q8_check(q, qs, ref, what):
+    """int8 rows (q, qs) against fp64 ref quantized the same way: s = max|row| / 127, q = round(row / s)."""
+    s_ref = ref.abs().amax(-1) / 127.0
+    q_ref = torch.round(ref / s_ref[:, None])
+    es = ((qs.double() - s_ref).abs() / s_ref).max().item()
+    dq = (q.double() - q_ref).abs()
+    check(es < 1e-5 and dq.max().item() <= 1 and (dq > 0).double().mean().item() < 1e-3,
+          f"{what}: scale rel {es:.1e}, int8 off by one in {(dq > 0).double().mean().item() * 100:.3f}% "
+          f"(max {dq.max().item():.0f})")
+
+
+for c in (256, 2048):
+    m, rows_b = 3000, 1500
+    x = (rn(m, c) * 3 + rn(1, c)).half()
+    w = (1 + rn(c, s=0.2)).half()
+    s1, sh = (1 + rn(2, c, s=0.3)).half().float(), rn(2, c, s=0.3).half().float()
+    q8 = (torch.empty(m, c, device=dev, dtype=torch.int8), torch.empty(m, device=dev))
+    t10_vae.rms_mod(x, w, s1, sh, rows_b, q8=q8)
+    bi = torch.arange(m, device=dev) // rows_b
+    ref = x.double() * torch.rsqrt(x.double().pow(2).mean(-1, keepdim=True) + 1e-6) * w.double()
+    q8_check(*q8, ref * s1.double()[bi] + sh.double()[bi], f"rms_mod int8 C={c}")
+for n in (1024, 4096, 264):   # one warp per row in registers; the two-pass loop (wide, and n not 256 * k)
+    gu = (rn(777, 2 * n, s=3)).half()
+    ga, ua = gu[:, :n], gu[:, n:]
+    q8 = (torch.empty(777, n, device=dev, dtype=torch.int8), torch.empty(777, device=dev))
+    t10_vae.silu_mul_q8(ga, ua, *q8)
+    q8_check(*q8, ga.double() * torch.sigmoid(ga.double()) * ua.double(), f"silu_mul_q8 n={n} (g, u in one buffer)")
+
 # 2. na3d over q in a fused buffer
 for shape, ks in (((1, 13, 24, 24, 4, 64), (11, 11, 11)), ((1, 9, 12, 12, 8, 64), (3, 5, 5))):
     b, tt, hh, ww, nh2, _ = shape
@@ -158,9 +192,12 @@ with torch.inference_mode():
             calls = t10_vae._ST["calls"]
             fused = blk(x.clone(), *args16)
             took = t10_vae._ST["calls"] - calls
-        e, es = rel(fused, ref), rel(stock, ref)
+        with t10_vae.fused(int8=True):
+            q8 = blk(x.clone(), *args16)
+        e, es, e8 = rel(fused, ref), rel(stock, ref), rel(q8, ref)
         check(took == 1 and torch.isfinite(fused).all().item() and e <= 1.5 * es + 1e-4,
               f"{type(blk).__name__} {c} ch {grid}: fused rel {e:.2e}, stock fp16 {es:.2e} (vs fp32 block)")
+        check(torch.isfinite(q8).all().item() and e8 < 1e-2, f"  ... int8 GEMMs rel {e8:.2e}")
         del b32
 
     # 4. one tile
@@ -169,8 +206,18 @@ with torch.inference_mode():
     out_s = fsm.decode(z)
     with t10_vae.fused():
         out_f = fsm.decode(z)
+    with t10_vae.fused(int8=True):
+        out_8 = fsm.decode(z)
     f32 = copy.deepcopy(fsm).float()
     out_r = f32.decode(z.float())
+    real = None
+    if os.environ.get("LTX_LATENT"):
+        zr = torch.load(os.environ["LTX_LATENT"])[:, :, :16, :12, :12].contiguous().to(dev)
+        real = [f32.decode(zr.float())]
+        with t10_vae.fused():
+            real.append(fsm.decode(zr.half()))
+        with t10_vae.fused(int8=True):
+            real.append(fsm.decode(zr.half()))
     del f32
     torch.cuda.empty_cache()
 
@@ -182,8 +229,14 @@ with torch.inference_mode():
     check(torch.isfinite(out_f).all().item() and pf > 70 and pf > ps - 1.5,
           f"one tile {tuple(out_f.shape)}: fused {pf:.1f} dB, stock fp16 {ps:.1f} dB vs fp32; fused vs stock "
           f"{psnr(out_f, out_s):.1f} dB")
+    p8 = psnr(out_8, out_r)
+    check(torch.isfinite(out_8).all().item() and p8 > 47, f"one tile, int8 GEMMs: {p8:.1f} dB vs fp32 (random latent)")
+    if real is not None:
+        pr, p8r = psnr(real[1], real[0]), psnr(real[2], real[0])
+        check(pr > 75 and p8r > 58, f"real tile: fused {pr:.1f} dB, int8 GEMMs {p8r:.1f} dB vs fp32")
     if not NO_TIME:
-        for nm, ctx_ in (("stock fp16", None), ("fused", t10_vae.fused)):
+        for nm, ctx_ in (("stock fp16", None), ("fused", t10_vae.fused),
+                         ("fused + int8 GEMMs", lambda: t10_vae.fused(int8=True))):
             cm = ctx_() if ctx_ else None
             if cm:
                 cm.__enter__()

@@ -2,13 +2,13 @@
 
     COMFYUI_DIR=/path/to/ComfyUI LTX_VAE=/path/to/ltx-2.5-video-vae.safetensors \
     python tests/gpu_test_vae_tiled.py [frames=121] --clip any_clip.mp4 [--devices cuda:0,cuda:1,cuda:2,cuda:3]
-        [--vae-device cuda:3] [--tiles 384/64/128/16] [--fp16-fused]
+        [--vae-device cuda:3] [--tiles 384/64/128/16] [--fp16-fused [--int8]]
 
 Real content: frames of any video (704x1280 was measured) are encoded once in fp32, then decoded (fp32) by the stock
 node on the VAE's card and by VAEDecodeTiledMultiGPU over all the cards.  Gate: the two images are bit-identical
 (max abs diff 0).  Prints both times and the tiles per card.
 --fp16-fused (Turing): decode with an fp16 VAE, the tensor-core na3d and t10_vae's fused blocks on both sides (the
-stock node inside the same contexts); the gate is the same.
+stock node inside the same contexts); the gate is the same.  --int8 adds the int8 decoder GEMMs (int8_gemms) to both.
 """
 import contextlib
 import os
@@ -81,10 +81,11 @@ def main():
           flush=True)
     s = {"samples": lat}
     fused = "--fp16-fused" in ARGV
+    int8 = fused and "--int8" in ARGV
     if fused:
         vae = comfy.sd.VAE(sd=sd, metadata=meta, device=vdev, dtype=torch.float16)
     ctx = (lambda: contextlib.ExitStack()) if not fused else lambda: _stack(p100_na3d.use_p100_na3d(True),
-                                                                             par.t10_fused(True))
+                                                                             par.t10_fused(True, int8))
     with ctx():
         nodes.VAEDecodeTiled().decode(vae, {"samples": lat[:, :, :2]}, size, ov, t, t_ov)   # warm-up on the VAE's card
         torch.cuda.synchronize(vdev)
@@ -97,7 +98,7 @@ def main():
         torch.cuda.reset_peak_memory_stats(i)
     t0 = time.time()
     img = par.VAEDecodeTiledMultiGPU().decode(vae, s, size, ov, t, t_ov, devices, p100_na3d=fused,
-                                              fused_blocks=fused)[0]
+                                              fused_blocks=fused, int8_gemms=int8)[0]
     t_par = time.time() - t0
     peaks = [round(torch.cuda.max_memory_allocated(i) / 2**30, 1) for i in range(torch.cuda.device_count())]
     print(f"multi-GPU decode: {t_par:.1f}s  ({t_ref / t_par:.2f}x)  stats {par.STATS}  peak GiB per card {peaks}",

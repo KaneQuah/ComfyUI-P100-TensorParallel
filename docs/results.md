@@ -404,7 +404,8 @@ with an illegal memory access on the TP node's first forward.
 | shard build from block buffers | 109.1 |
 | `TextEncoderLayerSplit` | 93.0 |
 | prompt padding trimmed, text connectors cached and fp16, Gemma reloaded from page-locked RAM | 89.7 (hotter cards: 1102 MHz average against 1157) |
-| fused VAE decoder blocks (`fused_blocks`) | **86.6** (1108 MHz) |
+| fused VAE decoder blocks (`fused_blocks`) | 86.6 (1108 MHz) |
+| int8 decoder GEMMs (`int8_gemms`) | **83.7** (1108 MHz; the decode is 1.2 s of the 2.9, the rest model-load time) |
 
 **Smaller levers.** A timing hook on ComfyUI's load, unload and conditioning calls (card-synchronized) accounted
 for the time outside the sampler steps and the decode. Four changes:
@@ -490,6 +491,30 @@ is 40.3 dB, with the same profile: rows next to the region's own top edge agree 
 pixel (±380 px), and its windows shift inward at a tile edge as at a frame edge. So any tiling moves most of a tile.
 That is ~37 dB more than the fp16 and fused-block changes do (77 dB from the fp32 decode). An untiled decode of the
 frame would need ~22 GiB on one card.
+
+**int8 decoder GEMMs.** The decoder's linears were ~1.0 s of a 384 px tile in fp16. On int8 tensor cores (t10_int8,
+per-token activation and per-channel weight scales) they take 0.71 s, but a separate pass to quantize the activations
+took back all of it: a tile 2.80 → 2.71 s. So the fused kernels now write their output as int8 rows with a scale per
+row: rms_mod before qkv and before gate+up (now one GEMM), and SiLU × up before down. The attention and context
+projections stay fp16; their inputs come from na3d and the latent context, where a quantize pass costs more than
+their int8 GEMM saves. The weights are quantized when a decode starts (~30 ms a card) and dropped at its end, so they
+take no memory while the VAE sits offloaded. The default CUTLASS tile shapes are within 15 ms per tile of the best one
+for each GEMM.
+
+| one tile, one T10 (test run) | time | peak | real tile from fp32 | random latent from fp32 |
+|---|---|---|---|---|
+| fused blocks | 2.91 s | 5.25 GiB | 84.5 dB | 77.6 dB |
+| fused blocks + int8 GEMMs | 2.56 s | 5.57 GiB | 64.3 dB | 50.2 dB |
+
+- 64 dB is 0.2 of an 8-bit level RMS. On another 384 px region of the clip the worst pixel was off by 0.038 of the
+  [-1, 1] range (5 levels). Each GEMM costs about the same: int8 qkv alone gives 67.6 dB, gate+up 67.2, down 64.7.
+  A random latent drives the decoder's activations harder, hence its lower figure.
+- Per block, int8 is within 3.3e-3 of the fp32 block (stage 5), against 3.7e-4 in fp16.
+- Clip: decode node 13.8 → 12.6 s and 14.9 → 13.6 s for the second clip (8 tiles in 11.0 s; cards busy 10.3 and
+  10.6 s), at the same average clock (1108 MHz). Clip 86.6 → 83.7 s cold, 74.1 → 73.1 s warm. The rest of the cold
+  gain is the text encoder's load (7.5 → 6.3 s), and sampling ran ~1 s slower on hotter cards.
+- The two-card decode equals the one-card decode, bit for bit (`tests/gpu_test_vae_tiled.py --fp16-fused --int8`).
+- The tile is now ~2.55 s: na3d 1.05 s, the int8 GEMMs and fp16 projections ~0.5 s, the rest elementwise.
 
 **8 s clip (193 frames) on two T10s**, the graph above with 193 frames: the same prompts, seeds and settings as the
 two-P100 example (`ltx25_t2v_2gpu_api.json`), apart from the Turing options. It fits in memory as it is

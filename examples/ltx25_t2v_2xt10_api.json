@@ -343,7 +343,8 @@
       "devices": "cuda:0,cuda:1",
       "na_tile_budget": 22,
       "p100_na3d": true,
-      "fused_blocks": true
+      "fused_blocks": true,
+      "int8_gemms": true
     }
   },
   "adec": {

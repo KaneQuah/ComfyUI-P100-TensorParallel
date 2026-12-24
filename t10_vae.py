@@ -18,20 +18,29 @@ adding inside the GEMM (addmm_ into x, bias folded into the next pass) rounds tw
 with cuBLAS's fp16 split-K reduction it took the blocks to 1.2-1.6x the stock fp16 error.  As it is, a block's
 error against the fp32 block equals the stock fp16 block's, and a decoded tile is 77.6 dB from the fp32 decode
 (stock fp16: 77.2 dB; tests/gpu_test_t10_vae.py).
+int8=True (VAEDecodeTiledMultiGPU's int8_gemms) moves qkv, gate+up (one GEMM) and down to int8 tensor cores
+(t10_int8's GEMM, per-token activation and per-channel weight scales).  rms_mod and silu_mul_q8 write their output as
+int8 rows with a scale per row, so no separate quantize pass runs; without that pass the int8 GEMMs' gain was all
+spent.  A tile 2.9 -> 2.6 s; a real tile 64 dB from the fp32 decode instead of 84.
     with t10_vae.fused(): ... decode ...   # NABlock / DiffusionNABlock run fused for fp16 CUDA inputs on sm_7x
 Anything else (fp32 VAE, another card, no library, an unexpected shape) runs the stock forward.
 Build: kernels/build.sh.
 """
 import contextlib
 import ctypes
+import importlib.util
 import os
+import sys
 import threading
 
 import torch
 
 _SO = os.environ.get("T10_VAE_SO") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "kernels",
                                                    "t10_vae.so")
-_ST = {"lib": None, "off": False, "err": None, "depth": 0, "saved": None, "calls": 0}
+_ST = {"lib": None, "off": False, "err": None, "depth": 0, "saved": None, "calls": 0, "int8": False}
+# The linears int8=True moves: qkv, gate+up, down, whose inputs the fused kernels quantize as they write them.  The
+# attention and context projections stay fp16: a separate quantize pass costs more than their int8 GEMM saves.
+I8_GEMMS = set(os.environ.get("T10_VAE_I8", "qkv,gu,down").split(","))
 _LOCK = threading.Lock()
 ROWS = 65536          # row chunk for the pre-attention norm and the MLP (the stock MLP_TOKEN_CHUNK)
 
@@ -44,10 +53,11 @@ def _lib():
             try:
                 lib = ctypes.CDLL(_SO)
                 vp, ll, i, f = ctypes.c_void_p, ctypes.c_longlong, ctypes.c_int, ctypes.c_float
-                lib.t10_vae_rms_mod.argtypes = [vp, ll, vp, vp, vp, ll, ll, vp, ll, ll, i, f, vp]
+                lib.t10_vae_rms_mod.argtypes = [vp, ll, vp, vp, vp, ll, ll, vp, ll, vp, vp, ll, i, f, vp]
                 lib.t10_vae_qk_rope.argtypes = [vp, ll, ll, i, vp, vp] + [vp] * 6 + [i] * 6 + [f, vp]
                 lib.t10_vae_silu_mul.argtypes = [vp, ll, vp, ll, ll, i, vp]
-                for fn in (lib.t10_vae_rms_mod, lib.t10_vae_qk_rope, lib.t10_vae_silu_mul):
+                lib.t10_vae_silu_mul_q8.argtypes = [vp, ll, vp, ll, vp, vp, ll, i, vp]
+                for fn in (lib.t10_vae_rms_mod, lib.t10_vae_qk_rope, lib.t10_vae_silu_mul, lib.t10_vae_silu_mul_q8):
                     fn.restype = i
                 _ST["lib"] = lib
             except OSError as e:
@@ -68,14 +78,21 @@ def _p(t):
     return None if t is None else t.data_ptr()
 
 
-def rms_mod(x, w, scale1=None, shift=None, rows_per_batch=None, out=None, eps=1e-6):
+def rms_mod(x, w, scale1=None, shift=None, rows_per_batch=None, out=None, eps=1e-6, q8=None):
     """x [M, C] fp16 (rows contiguous) -> rmsnorm(x) * w (* scale1 + shift; their row b serves x rows
-    b * rows_per_batch ..)."""
+    b * rows_per_batch ..).  q8 = (int8 [M, C] contiguous, fp32 [M]): the result row-quantized into those instead,
+    which are returned."""
     m, c = x.shape
-    y = torch.empty(m, c, device=x.device, dtype=torch.float16) if out is None else out
     sld = scale1.stride(0) if scale1 is not None else 0
+    if q8 is not None:
+        q, qs = q8
+        _chk(_lib().t10_vae_rms_mod(x.data_ptr(), x.stride(0), w.data_ptr(), _p(scale1), _p(shift), sld,
+                                    rows_per_batch or max(m, 1), None, 0, q.data_ptr(), qs.data_ptr(), m, c, eps,
+                                    _stream(x.device)), "rms_mod")
+        return q, qs
+    y = torch.empty(m, c, device=x.device, dtype=torch.float16) if out is None else out
     _chk(_lib().t10_vae_rms_mod(x.data_ptr(), x.stride(0), w.data_ptr(), _p(scale1), _p(shift), sld,
-                                rows_per_batch or max(m, 1), y.data_ptr(), y.stride(0), m, c, eps,
+                                rows_per_batch or max(m, 1), y.data_ptr(), y.stride(0), None, None, m, c, eps,
                                 _stream(x.device)), "rms_mod")
     return y
 
@@ -95,6 +112,45 @@ def silu_mul_(g, u):
     _chk(_lib().t10_vae_silu_mul(g.data_ptr(), g.stride(0), u.data_ptr(), u.stride(0), g.shape[0], g.shape[1],
                                  _stream(g.device)), "silu_mul")
     return g
+
+
+def silu_mul_q8(g, u, q, qs):
+    """(q int8 [M, N] contiguous, qs fp32 [M]) = row-quantized silu(g) * u; g, u [M, N] fp16, contiguous rows."""
+    _chk(_lib().t10_vae_silu_mul_q8(g.data_ptr(), g.stride(0), u.data_ptr(), u.stride(0), q.data_ptr(), qs.data_ptr(),
+                                    g.shape[0], g.shape[1], _stream(g.device)), "silu_mul_q8")
+    return q, qs
+
+
+def _i8mod():
+    """t10_int8 (int8 GEMM, kernels/t10_int8/t10_int8.so), loaded once by file like the other sibling modules."""
+    mod = sys.modules.get("t10_int8")
+    if mod is None:
+        here = os.path.dirname(os.path.abspath(__file__))
+        spec = importlib.util.spec_from_file_location("t10_int8", os.path.join(here, "t10_int8.py"))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        sys.modules["t10_int8"] = mod
+    return mod
+
+
+_W8 = {}   # int8 weights while fused(int8=True) is open: (tag, weight ids, device) -> (storage, int8 [N, K], fp32 [N])
+
+
+def _wq8(tag, *ws):
+    """int8 weights (one scale per output row) of the row-concatenation of ws.  Cached until the outermost fused()
+    exits, so they hold no memory while the VAE sits offloaded; re-quantizing all of them takes ~30 ms per card."""
+    key = (tag, tuple(id(w) for w in ws), ws[0].device)
+    ver = tuple((w.data_ptr(), w.shape) for w in ws)   # no _version: the replicas' weights are inference tensors
+    hit = _W8.get(key)
+    if hit is not None and hit[0] == ver:
+        return hit[1], hit[2]
+    wq, sw = _i8mod().quantize_weight(torch.cat(ws) if len(ws) > 1 else ws[0])
+    _W8[key] = (ver, wq, sw)
+    return wq, sw
+
+
+def _i8(name):
+    return _ST["int8"] and name in I8_GEMMS
 
 
 def _fp16_on(dev, *ts):
@@ -131,12 +187,24 @@ def _attention(a, x, norm_w, scale1, shift):
     n = b * t * h * w
     x2 = x.view(n, c)
     qkv = torch.empty(n, 3 * c, device=x.device, dtype=torch.float16)
-    y = torch.empty(min(ROWS, n), c, device=x.device, dtype=torch.float16)
-    wq, bq = a.qkv.weight.t(), a.qkv.bias
-    for r0 in range(0, n, ROWS):
-        r1 = min(r0 + ROWS, n)
-        yc = rms_mod(x2[r0:r1], norm_w, scale1, shift, t * h * w, out=y[:r1 - r0])
-        torch.addmm(bq, yc, wq, out=qkv[r0:r1])
+    if _i8("qkv"):
+        I8 = _i8mod()
+        wq8, ws8 = _wq8("qkv", a.qkv.weight)
+        q8 = torch.empty(min(ROWS, n), c, device=x.device, dtype=torch.int8)
+        s8 = torch.empty(min(ROWS, n), device=x.device, dtype=torch.float32)
+        for r0 in range(0, n, ROWS):
+            r1 = min(r0 + ROWS, n)
+            rms_mod(x2[r0:r1], norm_w, scale1, shift, t * h * w, q8=(q8[:r1 - r0], s8[:r1 - r0]))
+            I8.gemm(q8[:r1 - r0], s8[:r1 - r0], wq8, ws8, a.qkv.bias, torch.float16, out=qkv[r0:r1])
+        del q8, s8
+    else:
+        y = torch.empty(min(ROWS, n), c, device=x.device, dtype=torch.float16)
+        wq, bq = a.qkv.weight.t(), a.qkv.bias
+        for r0 in range(0, n, ROWS):
+            r1 = min(r0 + ROWS, n)
+            yc = rms_mod(x2[r0:r1], norm_w, scale1, shift, t * h * w, out=y[:r1 - r0])
+            torch.addmm(bq, yc, wq, out=qkv[r0:r1])
+        del y
     inv = tuple(nd.rope_inv_freqs(d, a.rope_base, device=x.device) for d in a.rope_split)
     tables = nd._rope_tables((t, h, w), inv, x.device)
     qw = (a.q_norm.weight.detach() * a.scale).to(torch.float16)
@@ -153,16 +221,39 @@ def _mlp(mlp, x, norm_w, scale1, shift):
     b, t, h, w, c = x.shape
     n = b * t * h * w
     x2 = x.view(n, c)
-    y = torch.empty(min(ROWS, n), c, device=x.device, dtype=torch.float16)
+    hd = mlp.w_gate.weight.shape[0]
+    gu8, dn8 = _i8("gu"), _i8("down")
+    rows = min(ROWS, n)
+    if gu8 or dn8:
+        I8 = _i8mod()
+        s8 = torch.empty(rows, device=x.device, dtype=torch.float32)
+    if gu8:   # gate and up as one int8 GEMM -> [g | u]
+        wgu, sgu = _wq8("gu", mlp.w_gate.weight, mlp.w_up.weight)
+        q8 = torch.empty(rows, c, device=x.device, dtype=torch.int8)
+    else:
+        y = torch.empty(rows, c, device=x.device, dtype=torch.float16)
+    if dn8:
+        wdn, sdn = _wq8("down", mlp.w_down.weight)
+        h8 = torch.empty(rows, hd, device=x.device, dtype=torch.int8)
     for r0 in range(0, n, ROWS):
         r1 = min(r0 + ROWS, n)
         xc = x2[r0:r1]
-        yc = rms_mod(xc, norm_w, scale1, shift, t * h * w, out=y[:r1 - r0])
-        g = torch.mm(yc, mlp.w_gate.weight.t())
-        u = torch.mm(yc, mlp.w_up.weight.t())
-        silu_mul_(g, u)
-        del u
-        xc += torch.mm(g, mlp.w_down.weight.t())
+        if gu8:
+            rms_mod(xc, norm_w, scale1, shift, t * h * w, q8=(q8[:r1 - r0], s8[:r1 - r0]))
+            gu = I8.gemm(q8[:r1 - r0], s8[:r1 - r0], wgu, sgu, None, torch.float16)
+            g, u = gu[:, :hd], gu[:, hd:]
+        else:
+            yc = rms_mod(xc, norm_w, scale1, shift, t * h * w, out=y[:r1 - r0])
+            g = torch.mm(yc, mlp.w_gate.weight.t())
+            u = torch.mm(yc, mlp.w_up.weight.t())
+        if dn8:
+            silu_mul_q8(g, u, h8[:r1 - r0], s8[:r1 - r0])
+            del g, u
+            xc += I8.gemm(h8[:r1 - r0], s8[:r1 - r0], wdn, sdn, None, torch.float16)
+        else:
+            silu_mul_(g, u)
+            del u
+            xc += torch.mm(g, mlp.w_down.weight.t())
 
 
 def na_block_forward(self, x):
@@ -197,9 +288,10 @@ def diffusion_na_block_forward(self, x, latent_context, modulation):
 
 
 @contextlib.contextmanager
-def fused(enable=True):
+def fused(enable=True, int8=False):
     """NABlock / DiffusionNABlock forwards -> the fused ones while inside (class-wide; nests; thread-safe enough for
-    the decode workers, which run inside one such block opened by the main thread)."""
+    the decode workers, which run inside one such block opened by the main thread).  int8: the linears in I8_GEMMS
+    run on int8 tensor cores (t10_int8) when its library loads."""
     if not enable:
         yield
         return
@@ -209,6 +301,7 @@ def fused(enable=True):
             _ST["saved"] = (nd.NABlock.forward, nd.DiffusionNABlock.forward)
             nd.NABlock.forward = na_block_forward
             nd.DiffusionNABlock.forward = diffusion_na_block_forward
+            _ST["int8"] = bool(int8) and _i8mod()._lib() is not None
         _ST["depth"] += 1
     try:
         yield
@@ -217,3 +310,5 @@ def fused(enable=True):
             _ST["depth"] -= 1
             if _ST["depth"] == 0:
                 nd.NABlock.forward, nd.DiffusionNABlock.forward = _ST["saved"]
+                _ST["int8"] = False
+                _W8.clear()
