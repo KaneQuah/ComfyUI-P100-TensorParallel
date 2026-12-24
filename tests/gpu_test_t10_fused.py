@@ -188,6 +188,11 @@ if "--no-speed" not in sys.argv:
     old = tm(lambda: x.addcmul_(p.float() + bias, a[0]))
     new = tm(lambda: T.resid_(x, p, bias, a))
     print(f"gate residual [{m}, {d}]: ATen {old:.2f} ms, resid_ {new:.2f} ms")
+    o = torch.randn(m, 16 * 128, device=dev).half()
+    g = torch.randn(m, 16, device=dev)
+    old = tm(lambda: T.quant_rows((o.view(m, 16, 128) * (2.0 * torch.sigmoid(g)).unsqueeze(-1)).view(m, -1)))
+    new = tm(lambda: T.headgate_q8(o, g))
+    print(f"head gate + quant [{m}, 16x128]: ATen + quant_rows {old:.2f} ms, headgate_q8 {new:.2f} ms")
     hh, dh = 16, 128
     q = torch.randn(m, hh * dh, device=dev).half()
     k = torch.randn(m, hh * dh, device=dev).half()

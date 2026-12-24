@@ -78,6 +78,8 @@ ck = comfy.quant_ops.ck
 log = logging.getLogger("p100_ltx_tp")
 HOOK_MODE = os.environ.get("LTX_FP16_MODE_FILE")   # set by tools/ltx_fp16_hook.py; unset: auto = on
 MIN_M = 256   # tools/ltx_fp16_hook.py MIN_M
+PREFETCH_BLOCKS = int(os.environ.get("LTX_TP_PREFETCH", "3"))   # build(): blocks read ahead of the builders (0: off)
+DIRECT_IO = os.environ.get("LTX_TP_DIRECT", "1") != "0"           # build(): read the blocks with O_DIRECT
 ATTNS = ("attn1", "attn2", "audio_attn1", "audio_attn2", "audio_to_video_attn", "video_to_audio_attn")
 TABLES = ("scale_shift_table", "audio_scale_shift_table", "prompt_scale_shift_table",
           "audio_prompt_scale_shift_table", "scale_shift_table_a2v_ca_audio", "scale_shift_table_a2v_ca_video")
@@ -201,8 +203,58 @@ class GGUFSource:
 
     def __init__(self, path):
         from gguf import GGUFReader
+        self.path = path
         self.r = GGUFReader(path)
         self.t = {t.name: t for t in self.r.tensors}
+        self._views = {}   # tensor name -> its bytes in a block buffer (read_block), instead of the memmap
+
+    def read_block(self, i, fd, pool, chunk=16 << 20, align=4096):
+        """Read block i's tensors into one host buffer with parallel preads (pool) and serve their slices from it
+        until drop(names).  The builders' page faults on the memmap read ~2 GB/s off an NVMe that does ~4.6 this
+        way, and the buffer cannot be evicted between the read and the use, as page cache can when the host is short
+        of memory (ComfyUI has just moved the text encoder to RAM when the build starts).  fd may be O_DIRECT: the
+        ranges, the buffer and the chunks are 4 KiB aligned for it.  Returns the names."""
+        p = f"transformer_blocks.{i}."
+        ts = sorted((int(t.data_offset), name) for name, t in self.t.items() if name.startswith(p))
+        ranges = []   # merged [file offset, length, buffer offset]: a block's tensors sit in two places in the file
+        for o, name in ts:
+            end = -(-(o + int(self.t[name].n_bytes)) // align) * align
+            o -= o % align
+            if ranges and o <= ranges[-1][0] + ranges[-1][1] + (1 << 20):
+                ranges[-1][1] = max(ranges[-1][1], end - ranges[-1][0])
+            else:
+                ranges.append([o, end - o, 0])
+        for k in range(1, len(ranges)):
+            ranges[k][2] = ranges[k - 1][2] + ranges[k - 1][1]
+        raw = np.empty(ranges[-1][2] + ranges[-1][1] + align, np.uint8)
+        a0 = -raw.ctypes.data % align
+        buf = raw[a0:a0 + ranges[-1][2] + ranges[-1][1]]
+        size = os.fstat(fd).st_size
+
+        def read(job):
+            off, at, ln = job
+            while ln:
+                got = os.preadv(fd, [memoryview(buf)[at:at + ln]], off)
+                if got <= 0:
+                    if off >= size:    # the last range, rounded up past the end of the file
+                        return
+                    raise OSError(f"{self.path}: short read at {off}")
+                off, at, ln = off + got, at + got, ln - got
+        list(pool.map(read, [(o + c, b + c, min(chunk, n - c)) for o, n, b in ranges for c in range(0, n, chunk)]))
+        views = {}
+        for o, name in ts:
+            o0, _, b = next(r for r in reversed(ranges) if r[0] <= o)
+            d = self.t[name].data   # the memmap view: only its dtype and shape are used
+            views[name] = np.frombuffer(buf, d.dtype, d.size, b + o - o0).reshape(d.shape)
+        self._views.update(views)
+        return list(views)
+
+    def drop(self, names=None):
+        """Forget block buffers (all when names is None): slices come from the memmap again."""
+        if names is None:
+            self._views.clear()
+        for name in names or ():
+            self._views.pop(name, None)
 
     def has(self, name):
         return name in self.t
@@ -212,7 +264,7 @@ class GGUFSource:
         kind = t.tensor_type.name
         if kind not in ("Q8_0", "F32", "F16"):
             raise ValueError(f"p100_ltx_tp: {name} is {kind}; only Q8_0/F32/F16 are supported")
-        return t, kind
+        return t, kind, self._views.get(name, t.data)
 
     pinned = False   # build(pinned=True): gather straight into pinned host memory, copy asynchronously
 
@@ -225,24 +277,24 @@ class GGUFSource:
         return torch.from_numpy(np.ascontiguousarray(view)).to(dev)
 
     def rows(self, name, sl, dev):
-        t, kind = self._info(name)
-        v = t.data[sl]
+        t, kind, data = self._info(name)
+        v = data[sl]
         if kind == "Q8_0":
             k = int(t.shape[0])
             return _Q8(self._to(v, dev), v.shape[0], k)
         return _Dense(self._to(v, dev))
 
     def cols(self, name, sl, dev):
-        t, kind = self._info(name)
+        t, kind, data = self._info(name)
         if kind == "Q8_0":
             assert sl.start % 32 == 0 and sl.stop % 32 == 0, f"{name}: column split not on a 32-block boundary"
-            v = t.data[:, sl.start // 32 * 34: sl.stop // 32 * 34]
+            v = data[:, sl.start // 32 * 34: sl.stop // 32 * 34]
             return _Q8(self._to(v, dev), v.shape[0], sl.stop - sl.start)
-        return _Dense(self._to(t.data[:, sl], dev))
+        return _Dense(self._to(data[:, sl], dev))
 
     def full(self, name, dev):
-        t, kind = self._info(name)
-        return self._to(t.data, dev).to(torch.float32)
+        _, _, data = self._info(name)
+        return self._to(data, dev).to(torch.float32)
 
 
 class StateDictSource:
@@ -525,15 +577,23 @@ class LTXTensorParallel:
         self.src.pinned = pinned
         cards = [{} for _ in range(n)]
 
+        progress = [0] * n     # blocks done per card; the loader stays PREFETCH_BLOCKS ahead of the slowest
+        stop = threading.Event()
+        load = threads and n > 1 and PREFETCH_BLOCKS > 0 and hasattr(self.src, "read_block")
+        ready = {i: threading.Event() for i in self.block_ids}
+
         def card(k):
             dev = self.devs[k]
             with torch.cuda.device(dev) if dev.type == "cuda" else contextlib.nullcontext():
-                for i in self.block_ids:
+                for idx, i in enumerate(self.block_ids):
+                    if load:
+                        ready[i].wait()
                     cards[k][i] = self._card_shard(i, k, dev)
                     if self.int8_names:
                         self._to_int8(cards[k][i])
                     if dev.type == "cuda":
                         torch.cuda.current_stream(dev).synchronize()
+                    progress[k] = idx + 1
 
         try:
             if threads and n > 1:
@@ -545,9 +605,14 @@ class LTXTensorParallel:
                     except BaseException as e:  # noqa: BLE001 - re-raised below in the caller's thread
                         errors.append(e)
                 workers = [threading.Thread(target=run, args=(k,), daemon=True) for k in range(n)]
+                if load:
+                    workers.append(threading.Thread(target=self._load, args=(progress, stop, ready), daemon=True))
                 for w in workers:
                     w.start()
-                for w in workers:
+                for w in workers[:n]:
+                    w.join()
+                stop.set()
+                for w in workers[n:]:
                     w.join()
                 if errors:
                     raise errors[0]
@@ -556,6 +621,8 @@ class LTXTensorParallel:
                     card(k)
         finally:
             self.src.pinned = False
+            if load:
+                self.src.drop()
         shards = {i: [cards[k][i] for k in range(n)] for i in self.block_ids}
         tot = [sum(v.nbytes() for d in cards[k].values() for v in d.values() if isinstance(v, (_Q8, _Dense, _I8)))
                for k in range(n)]
@@ -563,10 +630,46 @@ class LTXTensorParallel:
         _LIVE.append(self)
         STATS["build_s"] = time.time() - t0
         STATS["room_s"] = room_s
+        pf = STATS.pop("load", None)
+        if pf:
+            log.info("[p100_ltx_tp] read %d blocks, %.1f GiB in %.1f s (%.1f s of it waiting for the builders)",
+                     pf[0], pf[1] / 2**30, pf[2], pf[3])
         log.info("[p100_ltx_tp] built %d blocks over %s in %.1f s (%.1f s of it freeing the cards; threads=%s "
                  "pinned=%s); shard bytes per card %s; int8 linears %s", len(shards), ",".join(map(str, self.devs)),
                  STATS["build_s"], room_s, threads, pinned, [f"{b / 2**30:.2f} GiB" for b in tot],
                  ",".join(sorted(self.int8_names)) or "none")
+
+    def _load(self, progress, stop, ready, workers=4):
+        """build()'s reader: block buffers (GGUFSource.read_block) up to PREFETCH_BLOCKS ahead of the slowest card
+        builder, each dropped once every card has its shard.  On an error the builders read the memmap instead."""
+        from concurrent.futures import ThreadPoolExecutor
+        t0, nb, waited, held = time.time(), 0, 0.0, []
+        try:   # O_DIRECT: no page cache to reclaim for (or evict others' files from) on a host short of memory
+            fd = os.open(self.src.path, os.O_RDONLY | (os.O_DIRECT if DIRECT_IO else 0))
+        except OSError:
+            fd = os.open(self.src.path, os.O_RDONLY)
+        try:
+            with ThreadPoolExecutor(workers) as pool:
+                for idx, i in enumerate(self.block_ids):
+                    tw = time.time()
+                    while min(progress) < idx - PREFETCH_BLOCKS and not stop.is_set():
+                        stop.wait(0.002)
+                    waited += time.time() - tw
+                    while held and min(progress) > held[0][0]:
+                        self.src.drop(held.pop(0)[1])
+                    if stop.is_set():
+                        return
+                    names = self.src.read_block(i, fd, pool)
+                    held.append((idx, names))
+                    nb += sum(int(self.src.t[m].n_bytes) for m in names)
+                    ready[i].set()
+                    STATS["load"] = (idx + 1, nb, time.time() - t0, waited)
+        except (OSError, ValueError, MemoryError) as e:
+            log.warning("[p100_ltx_tp] block reader stopped (%s); reading the memmap instead", e)
+        finally:
+            os.close(fd)
+            for e in ready.values():
+                e.set()
 
     def release(self, *_):
         if self in _LIVE:

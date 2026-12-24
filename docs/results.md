@@ -346,11 +346,22 @@ writing a [14080, 4096] fp32 tensor. Five kernels replace the chains; one call e
 | FFN bias + gelu + int8 quantization (bias moved into the GEMM epilogue) | 9.03 ms | 1.09 ms |
 | all-reduced fp16 partial → fp32, + bias, × gate, + residual | 4.97 ms | 1.92 ms |
 | q / k: sums of squares, norm, rope, fp16 in the attention layout | 15.75 ms | 2.43 ms |
-| attention output × per-head gate, int8 quantization | (new) | |
+| attention output × per-head gate, int8 quantization | 1.51 ms | 0.28 ms |
 
 Block (`--attention int8 --overlap --timestep clip`): stage 2 215 → 153 ms, stage 1 58 → 43 ms; block update error
 against fp32 attention 6.20e-3 → 6.21e-3 (unchanged). Clip 132.7 → 115.8 s: a stage-1 step 3.0 → 2.1 s, a stage-2
 step 11.4 → 8.0 s. Same take, 20.3 dB against the unfused clip, audio correlation 0.989.
+
+**Shard build from block buffers.** The build sliced every shard out of the GGUF's memmap, so the file came in
+through page faults with 128 KiB readahead: ~2 GB/s off an NVMe that reads 4.6 GiB/s with four 16 MiB preads in
+parallel. In a clip it was worse than that (11.9 s for 48 blocks): ComfyUI moves the text encoder to RAM (~26 GB)
+just before the build, the host is then short of memory, and pages read ahead were evicted before the builders used
+them, so 27 GB came off the disk for 18.4 GiB of blocks. A reader thread now reads each block once (both cards slice
+from the same buffer), with O_DIRECT and parallel preads, up to three blocks ahead of the slower card, and frees a
+block's buffer once both cards have their shard; there is no page cache to reclaim or lose. The shards are
+byte-identical. 48 blocks from a cold cache, outside ComfyUI: 10.4 → 4.7 s (reading the blocks into buffers through
+the page cache instead: 6.0 s). In the clip: build 11.9 → 5.3 s, clip 115.8 → 109.1 s. `LTX_TP_DIRECT=0` reads
+through the page cache, `LTX_TP_PREFETCH=0` goes back to the memmap.
 
 Flash and cuDNN SDPA have no sm_75 kernels. The node's `sdpa` mode passes fp32 q/k/v, which misses the tensor cores;
 `sdpa16` casts to fp16 first and runs in the same query chunks as `gemm16`, so `overlap_comm` works with it.

@@ -218,6 +218,8 @@ Replace the image, prompt and model file names with yours. Notes:
   quantization or layout that follows; `LTX_TP_FUSED=0` turns them off). Audio
   linears stay as they are. **`int8_skip`** names linears to leave at 16F: the default `attn2.to_q` (text-attention
   queries) has outlier channels, and int8 gives it 0.16 relative error against 0.002 at 16F.
+- **Shard build:** a reader thread reads each block of the GGUF once, with O_DIRECT, into a buffer both cards
+  slice from (`LTX_TP_DIRECT=0`: through the page cache; `LTX_TP_PREFETCH=0`: page faults on the memmap, as before).
 - **`attention`** on the LTX node: `gemm16` (default; cuBLAS 16F GEMMs and the row-softmax kernel, the P100 choice),
   `sdpa16` (torch's memory-efficient SDPA on fp16; on Turing faster and more accurate), `int8` (Turing and newer:
   comfy_kitchen's int8 attention, SageAttention-style, for the video self and text attentions, the rest as `sdpa16`;
