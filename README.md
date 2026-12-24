@@ -194,7 +194,7 @@ canvas.
 - [examples/ltx25_t2v_2xt10_api.json](examples/ltx25_t2v_2xt10_api.json): the same graph for two Tesla T10s, 5 s.
   This is the graph behind the T10 numbers above.
   - Gemma gets 11 GB on each card (14.6 GiB cards).
-  - `int8=on`, `attention="sdpa16"`, fp16 VAE on `cuda:1`.
+  - `int8=on`, `attention="int8"`, fp16 VAE on `cuda:1`.
   - Longer clips were not tried on T10s.
 
 Replace the image, prompt and model file names with yours. Notes:
@@ -217,8 +217,10 @@ Replace the image, prompt and model file names with yours. Notes:
   linears stay as they are. **`int8_skip`** names linears to leave at 16F: the default `attn2.to_q` (text-attention
   queries) has outlier channels, and int8 gives it 0.16 relative error against 0.002 at 16F.
 - **`attention`** on the LTX node: `gemm16` (default; cuBLAS 16F GEMMs and the row-softmax kernel, the P100 choice),
-  `sdpa16` (torch's memory-efficient SDPA on fp16; on Turing faster and more accurate), or `sdpa` (ComfyUI's own
-  attention in fp32).
+  `sdpa16` (torch's memory-efficient SDPA on fp16; on Turing faster and more accurate), `int8` (Turing and newer:
+  comfy_kitchen's int8 attention, SageAttention-style, for the video self and text attentions, the rest as `sdpa16`;
+  needs comfy_kitchen with its CUDA extension, which runs beside a cu12x torch although ComfyUI switches the rest of
+  that backend off there), or `sdpa` (ComfyUI's own attention in fp32).
 - **`linear16="auto"`** on the LTX node means 16F linears. If ComfyUI was started through
   `tools/launch_comfyui.py`, it instead follows that launcher's mode file, so the rest of the DiT and the split
   blocks always agree. The launcher installs `tools/ltx_fp16_hook.py`, the one-card 16F path for LTX's other

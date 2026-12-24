@@ -28,7 +28,7 @@
       ],
       "unet_name": "LTX-2.5-Distilled-Q8_0.gguf",
       "devices": "cuda:0,cuda:1",
-      "attention": "sdpa16",
+      "attention": "int8",
       "linear16": "auto",
       "reduce16": true,
       "release": "at_decode",

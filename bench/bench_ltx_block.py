@@ -38,7 +38,7 @@ ap.add_argument("--int8-skip", default=None, help="int8_skip (default: the node'
 ap.add_argument("--timestep", default="frame", choices=["frame", "clip"],
                 help="frame: one timestep per latent frame, as in image-to-video (the first frame differs); clip: one "
                      "timestep for every token, as in text-to-video")
-ap.add_argument("--attention", default="gemm16", choices=["gemm16", "sdpa16"], help="the node's attention mode")
+ap.add_argument("--attention", default="gemm16", choices=["gemm16", "sdpa", "sdpa16", "int8"], help="the node's attention mode")
 ap.add_argument("--overlap", action="store_true", help="overlap_comm=True (wall time and --dump only, no profile)")
 ap.add_argument("--sm-min", type=int, default=0, help="override p100_h3_precision._SM_MIN (24512 = the old gate)")
 ap.add_argument("--dump", default="", help="save one block's (video, audio) output from fresh inputs to this file")

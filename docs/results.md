@@ -327,6 +327,15 @@ per frame and broadcasts instead (same arithmetic, bit-identical block output): 
 text-to-video graph every token shares one timestep, the values are single vectors already, and the clip time did not
 change (`--timestep clip` benches that case).
 
+**int8 attention** (`attention="int8"`: comfy_kitchen 0.2.37's `int8_attention`, Q/K int8 after a Hadamard
+rotation, P uint8, V int8, fp32 softmax). One call at stage-2 shapes on one T10: video self-attention (14080 × 14080
+tokens, 16 heads of 128) 89.4 → 28.4 ms, text attention (1024 keys) 6.3 → 2.9 ms. Block 0 with real weights against
+the same block with fp32 attention, error of the block's video update: `sdpa16` 3.9e-3, `int8` 6.2e-3 (stage 1: 3.7e-3,
+6.2e-3). Taking the audio attentions to int8 as well raised the audio update's error from 8e-5 to 2.4e-3 and saved
+nothing, so they stay `sdpa16`. Block time 284 → 221 ms (stage 1 63 → 58). Clip, with the fp16 flags above: 148.8 →
+132.7 s, stage 2 48.5 → 36.4 s (a step 15.3 → 11.4 s; more than the block bench predicts, the cards hold higher
+clocks under the cap). Same take, 20.0 dB against the `sdpa16` clip, audio correlation 0.962.
+
 Flash and cuDNN SDPA have no sm_75 kernels. The node's `sdpa` mode passes fp32 q/k/v, which misses the tensor cores;
 `sdpa16` casts to fp16 first and runs in the same query chunks as `gemm16`, so `overlap_comm` works with it.
 

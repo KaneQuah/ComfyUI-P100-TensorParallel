@@ -327,7 +327,7 @@ def _nout(sh):
 
 
 # ---------------- the split block ----------------
-ATTENTION_MODES = ("gemm16", "sdpa", "sdpa16")
+ATTENTION_MODES = ("gemm16", "sdpa", "sdpa16", "int8")
 
 
 def _sdpa_chunks(q, k, v, out, mq, scale):
@@ -340,6 +340,45 @@ def _sdpa_chunks(q, k, v, out, mq, scale):
         q1 = min(s, q0 + mq)
         with sdpa_kernel(SDPBackend.EFFICIENT_ATTENTION):
             o = F.scaled_dot_product_attention(q[None, :, q0:q1], k[None], v[None], scale=scale)
+        out[q0:q1] = o[0].transpose(0, 1)
+        yield
+
+
+_CKI8 = {}
+I8_ATTN = ("attn1", "attn2")   # attention="int8" covers the video self / text attentions (where the time is); the
+#                                audio ones and the audio<->video ones (<= 126 audio tokens on a side) stay sdpa16:
+#                                int8 there saved nothing and raised the audio stream's error 30x
+
+
+def _int8_attention_ok(dev):
+    """comfy_kitchen's int8 attention (its CUDA extension, sm_75 and newer; it runs beside a cu12x torch although
+    ComfyUI turns the rest of that backend off there)."""
+    if dev not in _CKI8:
+        try:
+            import comfy_kitchen
+            _CKI8[dev] = (dev.type == "cuda" and torch.cuda.get_device_capability(dev) >= (7, 5)
+                          and comfy_kitchen.int8_attention_is_available())
+        except Exception as e:   # no comfy_kitchen, or no CUDA extension in it
+            log.warning("[p100_ltx_tp] int8 attention unavailable (%s): using sdpa16", e)
+            _CKI8[dev] = False
+    return _CKI8[dev]
+
+
+def _bhsd16(t, h, d):
+    """[1, S, h*d] (any float) -> fp16 [1, h, S, d], contiguous: one pass."""
+    s = t.shape[1]
+    return torch.empty(1, h, s, d, device=t.device, dtype=torch.float16).copy_(t.view(1, s, h, d).transpose(1, 2))
+
+
+def _i8_chunks(q, k, v, out, mq, scale):
+    """attention="int8": _sdpa_chunks's contract through comfy_kitchen's int8 attention (Q and K int8 after a
+    Hadamard rotation, P uint8, V int8; softmax in fp32).  q: [1, S, H*D] (fp32), k, v: fp16 [1, H, N, D]
+    contiguous; out: fp16 [S, H, D].  Each query chunk is made contiguous on its own."""
+    import comfy_kitchen
+    s, h, d = out.shape
+    for q0 in range(0, s, mq):
+        q1 = min(s, q0 + mq)
+        o = comfy_kitchen.int8_attention(_bhsd16(q[:, q0:q1], h, d), k, v, scale=scale)
         out[q0:q1] = o[0].transpose(0, 1)
         yield
 
@@ -721,10 +760,17 @@ class LTXTensorParallel:
                         q = ltxm.apply_rotary_emb(q, pe)
                         kk = ltxm.apply_rotary_emb(kk, pe if kpe is None else kpe)
                 mask = masks[k]
-                fast = (self.attention in ("gemm16", "sdpa16") and mask is None and q.shape[0] == 1 and q.is_cuda)
-                if fast:
+                fast = (self.attention in ("gemm16", "sdpa16", "int8") and mask is None and q.shape[0] == 1
+                        and q.is_cuda)
+                if fast and self.attention == "int8" and name in I8_ATTN and _int8_attention_ok(q.device):
+                    s = q.shape[1]
+                    o = torch.empty(s, hl, dh, device=q.device, dtype=torch.float16)
+                    outs.append(o)
+                    gens.append(_i8_chunks(q, _bhsd16(kk, hl, dh), _bhsd16(v, hl, dh), o, min(self.P.GEMM_MQ, s),
+                                           dh ** -0.5))
+                elif fast:
                     s, nk = q.shape[1], kk.shape[1]
-                    sdpa = self.attention == "sdpa16"   # scales in fp32 inside the kernel: no pre-scaled q needed
+                    sdpa = self.attention != "gemm16"   # scales in fp32 inside the kernel: no pre-scaled q needed
                     qh = (q[0].reshape(s, hl, dh).transpose(0, 1) * (1.0 if sdpa else dh ** -0.5)).half()
                     kh = kk[0].reshape(nk, hl, dh).transpose(0, 1).half()
                     vh = v[0].reshape(nk, hl, dh).transpose(0, 1).half()
