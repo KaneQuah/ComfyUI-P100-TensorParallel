@@ -385,9 +385,9 @@ The node also runs each layer on the card that holds its weights (DisTorch2 runs
 the other card's layers over on every prompt). With fp32 activations that alone changed nothing (5.81 → 5.75 s per
 encode, the copies hid behind the compute); with fp16 linears it keeps them out of the way, and with every layer on a
 card (allocation `cuda:0,12gb;cuda:1,13gb;cpu,*`) nothing streams from RAM. Second encode 5.85 → 1.83 s,
-first 10.3 → 5.9 s, stage 1 34.5 → 27.3 s; clip 109.1 → 93.0 s. In one server, a second clip with a new prompt: 85 s. The
-conditioning against the fp32 encode: relative error 2.5e-4 (prompt) and 7.4e-4 (negative), cosine 1.0. The clip is the
-same take, 22.4 dB against the fp32-encoder clip (the sampler's divergence again).
+first 10.3 → 5.9 s, stage 1 34.5 → 27.3 s; clip 109.1 → 93.0 s. In one server, a second clip with a new prompt:
+85 s. The conditioning against the fp32 encode: relative error 2.5e-4 (prompt) and 7.4e-4 (negative), cosine 1.0.
+The clip is the same take, 22.4 dB against the fp32-encoder clip (the sampler's divergence again).
 
 ComfyUI's dynamic VRAM (on by default; these runs use `--disable-dynamic-vram`) crashes in its allocator (aimdo)
 with an illegal memory access on the TP node's first forward.
@@ -403,6 +403,21 @@ with an illegal memory access on the TP node's first forward.
 | fused elementwise kernels | 115.8 |
 | shard build from block buffers | 109.1 |
 | `TextEncoderLayerSplit` | **93.0** |
+
+**8 s clip (193 frames) on two T10s**, the graph above with 193 frames: the same prompts, seeds and settings as the
+two-P100 example (`ltx25_t2v_2gpu_api.json`), apart from the Turing options. It fits in memory as it is
+(`ff_chunk_tokens=8192`). Against the two-P100 clip measured on 2026-12-13 ("Everything together" above):
+
+| | 2× P100 | 2× T10 |
+|---|---|---|
+| power caps | 2 × 150 W | 2 × 100 W |
+| stage 1 (8 steps, shard build included) | 137.9 s | 36.1 s (3.3 s/step) |
+| stage 2 (3 steps) | 185.6 s | 43.8 s (~14 s/step) |
+| video decode (16 tiles) | 76.8 s | 29.1 s |
+| clip | 447 s | **132.6 s** (a second clip in the same server, new prompt: 129.1 s) |
+
+The P100 pair had one card behind the chipset (NCCL all-reduce ~2 GB/s); the T10s share one PCIe 4.0 switch, so part
+of the gap is the link.
 
 Flash and cuDNN SDPA have no sm_75 kernels. The node's `sdpa` mode passes fp32 q/k/v, which misses the tensor cores;
 `sdpa16` casts to fp16 first and runs in the same query chunks as `gemm16`, so `overlap_comm` works with it.
