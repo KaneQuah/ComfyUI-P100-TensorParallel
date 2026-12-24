@@ -86,6 +86,33 @@ _LIVE = []    # TP instances holding shards (release_all frees them)
 G = ltxav.BasicAVTransformerBlock.get_ada_values   # pure math; called with self=None
 
 
+def _ada(table, bsz, ts, sl=slice(None)):
+    """G without the per-token expansion: for a CompressedTimestep (one value per latent frame) the values stay per
+    frame, shaped [B, F, 1, D] to broadcast over x viewed as [B, F, P, D].  The same elementwise arithmetic as G's
+    expanded values, so the same bits, without writing (and then reading) a [B, T, D] copy of each.  Anything
+    else (audio, plain per-token timesteps) goes through G."""
+    if isinstance(ts, ltxav.CompressedTimestep) and ts.patches_per_frame > 1:
+        fr = ts.data.reshape(bsz, ts.num_frames, table.shape[0], -1)[:, :, sl, :]
+        tv = table[sl].unsqueeze(0).unsqueeze(0).to(device=ts.data.device, dtype=ts.data.dtype)
+        return tuple(v.unsqueeze(2) for v in (tv + fr).unbind(dim=2))
+    return G(None, table, bsz, ts, sl)
+
+
+def _fv(x, a):
+    """x [B, T, D] viewed as [B, F, P, D] when a is a per-frame value from _ada, else x."""
+    return x.view(a.shape[0], a.shape[1], -1, x.shape[-1]) if a.dim() == 4 else x
+
+
+def _addcmul_(x, y, g):
+    """x.addcmul_(y, g) with a per-frame or per-token gate g."""
+    _fv(x, g).addcmul_(_fv(y, g), g)
+
+
+def _adaln(x, scale, shift):
+    """ck.rms_adaln with per-frame or per-token scale / shift; the result has x's shape."""
+    return ck.rms_adaln(_fv(x, scale), scale, shift).view(x.shape)
+
+
 def _mod(name, fname):
     """Load a sibling custom-node module (once) for its helpers."""
     mod = sys.modules.get(name)
@@ -864,24 +891,25 @@ class LTXTensorParallel:
         def text_xattn(name, xkey, ckey, tab, ptab, tkey, pkey):
             if xadaln:
                 prep = each(lambda k, s, d: (
-                    G(None, d[tab], bsz, s[tkey], slice(6, 9)),
+                    _ada(d[tab], bsz, s[tkey], slice(6, 9)),
                     (d[ptab][None, None] + s[pkey].reshape(bsz, s[pkey].shape[1], 2, -1)).unbind(dim=2)))
-                xin = each(lambda k, s, d: ck.rms_adaln(s[xkey], prep[k][0][1], prep[k][0][0]))
+                xin = each(lambda k, s, d: _adaln(s[xkey], prep[k][0][1], prep[k][0][0]))
                 ctx = each(lambda k, s, d: s[ckey] * (1 + prep[k][1][1]) + prep[k][1][0])
             else:
                 xin = each(lambda k, s, d: comfy.ldm.common_dit.rms_norm(s[xkey]))
                 ctx = [s[ckey] for s in st]
             y = self._attention(i, name, xin, ctx, [s["attention_mask"] for s in st], none, none, to,
                                 getattr(module, name))
-            each(lambda k, s, d: s[xkey].add_(y[k] * prep[k][0][2] if xadaln else y[k]))
+            each(lambda k, s, d: _fv(s[xkey], prep[k][0][2]).add_(_fv(y[k], prep[k][0][2]) * prep[k][0][2])
+                 if xadaln else s[xkey].add_(y[k]))
 
         if run_vx:
-            ada = each(lambda k, s, d: G(None, d["scale_shift_table"], bsz, s["v_timestep"], slice(0, 2)))
-            xin = each(lambda k, s, d: ck.rms_adaln(s["vx"], ada[k][1], ada[k][0]))
+            ada = each(lambda k, s, d: _ada(d["scale_shift_table"], bsz, s["v_timestep"], slice(0, 2)))
+            xin = each(lambda k, s, d: _adaln(s["vx"], ada[k][1], ada[k][0]))
             y = self._attention(i, "attn1", xin, None, [_to(sam, d) for d in self.devs],
                                 [s["v_pe"] for s in st], none, to, module.attn1)
-            each(lambda k, s, d: s["vx"].addcmul_(y[k], G(None, d["scale_shift_table"], bsz, s["v_timestep"],
-                                                          slice(2, 3))[0]))
+            each(lambda k, s, d: _addcmul_(s["vx"], y[k], _ada(d["scale_shift_table"], bsz, s["v_timestep"],
+                                                               slice(2, 3))[0]))
             del xin, y, ada
             text_xattn("attn2", "vx", "v_context", "scale_shift_table", "prompt_scale_shift_table", "v_timestep",
                        "v_prompt_timestep")
@@ -903,23 +931,23 @@ class LTXTensorParallel:
                 def prep_a2v(k, s, d):
                     sa, ha = G(None, d["scale_shift_table_a2v_ca_audio"][:4, :], bsz,
                                s["a_cross_scale_shift_timestep"])[:2]
-                    sv, hv = G(None, d["scale_shift_table_a2v_ca_video"][:4, :], bsz,
-                               s["v_cross_scale_shift_timestep"])[:2]
-                    return ck.rms_adaln(s["vx"], sv, hv), axn[k] * (1 + sa) + ha
+                    sv, hv = _ada(d["scale_shift_table_a2v_ca_video"][:4, :], bsz,
+                                  s["v_cross_scale_shift_timestep"])[:2]
+                    return _adaln(s["vx"], sv, hv), axn[k] * (1 + sa) + ha
                 xs = each(prep_a2v)
                 y = self._attention(i, "audio_to_video_attn", [x[0] for x in xs], [x[1] for x in xs], none,
                                     [s["v_cross_pe"] for s in st], [s["a_cross_pe"] for s in st], to,
                                     module.audio_to_video_attn)
-                each(lambda k, s, d: s["vx"].addcmul_(y[k], G(None, d["scale_shift_table_a2v_ca_video"][4:, :], bsz,
-                                                              s["v_cross_gate_timestep"])[0]))
+                each(lambda k, s, d: _addcmul_(s["vx"], y[k], _ada(d["scale_shift_table_a2v_ca_video"][4:, :], bsz,
+                                                                   s["v_cross_gate_timestep"])[0]))
                 del xs, y
             if run_v2a:
                 def prep_v2a(k, s, d):
                     sa, ha = G(None, d["scale_shift_table_a2v_ca_audio"][:4, :], bsz,
                                s["a_cross_scale_shift_timestep"])[2:4]
-                    sv, hv = G(None, d["scale_shift_table_a2v_ca_video"][:4, :], bsz,
-                               s["v_cross_scale_shift_timestep"])[2:4]
-                    return axn[k] * (1 + sa) + ha, ck.rms_adaln(s["vx"], sv, hv)
+                    sv, hv = _ada(d["scale_shift_table_a2v_ca_video"][:4, :], bsz,
+                                  s["v_cross_scale_shift_timestep"])[2:4]
+                    return axn[k] * (1 + sa) + ha, _adaln(s["vx"], sv, hv)
                 xs = each(prep_v2a)
                 y = self._attention(i, "video_to_audio_attn", [x[0] for x in xs], [x[1] for x in xs], none,
                                     [s["a_cross_pe"] for s in st], [s["v_cross_pe"] for s in st], to,
@@ -930,11 +958,11 @@ class LTXTensorParallel:
             del axn
 
         if run_vx:
-            ada = each(lambda k, s, d: G(None, d["scale_shift_table"], bsz, s["v_timestep"], slice(3, 5)))
-            xin = each(lambda k, s, d: ck.rms_adaln(s["vx"], ada[k][1], ada[k][0]))
+            ada = each(lambda k, s, d: _ada(d["scale_shift_table"], bsz, s["v_timestep"], slice(3, 5)))
+            xin = each(lambda k, s, d: _adaln(s["vx"], ada[k][1], ada[k][0]))
             y = self._ff(i, "ff", xin)
-            each(lambda k, s, d: s["vx"].addcmul_(y[k], G(None, d["scale_shift_table"], bsz, s["v_timestep"],
-                                                          slice(5, 6))[0]))
+            each(lambda k, s, d: _addcmul_(s["vx"], y[k], _ada(d["scale_shift_table"], bsz, s["v_timestep"],
+                                                               slice(5, 6))[0]))
             del xin, y, ada
         if run_ax:
             ada = each(lambda k, s, d: G(None, d["audio_scale_shift_table"], bsz, s["a_timestep"], slice(3, 5)))

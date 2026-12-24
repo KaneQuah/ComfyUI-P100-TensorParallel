@@ -35,6 +35,9 @@ ap.add_argument("--stage1", action="store_true", help="stage-1 shapes (352x640: 
 ap.add_argument("--no-profile", action="store_true")
 ap.add_argument("--int8", action="store_true", help="int8=on (Turing: int8 tensor cores for the video-side linears)")
 ap.add_argument("--int8-skip", default=None, help="int8_skip (default: the node's, attn2.to_q)")
+ap.add_argument("--timestep", default="frame", choices=["frame", "clip"],
+                help="frame: one timestep per latent frame, as in image-to-video (the first frame differs); clip: one "
+                     "timestep for every token, as in text-to-video")
 ap.add_argument("--attention", default="gemm16", choices=["gemm16", "sdpa16"], help="the node's attention mode")
 ap.add_argument("--overlap", action="store_true", help="overlap_comm=True (wall time and --dump only, no profile)")
 ap.add_argument("--sm-min", type=int, default=0, help="override p100_h3_precision._SM_MIN (24512 = the old gate)")
@@ -65,8 +68,16 @@ def pe(tokens, inner, heads, dev):
     return ltxm.freqs_cis_matrix(3 * torch.randn(1, tokens, inner // 2, device=dev), 0, True, heads, torch.float32)
 
 
+def ts(n, d, dev):
+    """a video timestep tensor as the model hands it to the blocks: per frame (CompressedTimestep over PPF tokens per
+    frame) or, with --timestep clip, one row for the whole clip"""
+    if A.timestep == "clip":
+        return ltxav.CompressedTimestep(0.1 * torch.randn(1, 1, n * d, device=dev), PPF)
+    return ltxav.CompressedTimestep((0.1 * torch.randn(1, FR, n * d, device=dev)).repeat_interleave(PPF, dim=1), PPF)
+
+
 def inputs(dev):
-    vts = ltxav.CompressedTimestep((0.1 * torch.randn(1, FR, 9 * VD, device=dev)).repeat_interleave(PPF, dim=1), PPF)
+    vts = ts(9, VD, dev)
     r = lambda *s: torch.randn(*s, device=dev)   # noqa: E731
     return {
         "img": (r(1, S, VD), r(1, SA, AD)),
@@ -74,8 +85,10 @@ def inputs(dev):
         "v_timestep": vts, "a_timestep": 0.1 * r(1, SA, 9 * AD),
         "v_pe": pe(S, VH * VDH, VH, dev), "a_pe": pe(SA, AH * ADH, AH, dev),
         "v_cross_pe": pe(S, AH * ADH, AH, dev), "a_cross_pe": pe(SA, AH * ADH, AH, dev),
-        "v_cross_scale_shift_timestep": 0.1 * r(1, S, 4 * VD), "a_cross_scale_shift_timestep": 0.1 * r(1, SA, 4 * AD),
-        "v_cross_gate_timestep": 0.1 * r(1, S, VD), "a_cross_gate_timestep": 0.1 * r(1, SA, AD),
+        "v_cross_scale_shift_timestep": ts(4, VD, dev),
+        "a_cross_scale_shift_timestep": 0.1 * r(1, SA, 4 * AD),
+        "v_cross_gate_timestep": ts(1, VD, dev),
+        "a_cross_gate_timestep": 0.1 * r(1, SA, AD),
         "transformer_options": {}, "self_attention_mask": None,
         "v_prompt_timestep": 0.1 * r(1, 1, 2 * VD), "a_prompt_timestep": 0.1 * r(1, 1, 2 * AD),
     }

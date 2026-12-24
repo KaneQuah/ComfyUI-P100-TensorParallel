@@ -316,6 +316,17 @@ the same speed.
 | 3520 | 10.8 ms, 6.0e-3 | 6.0 ms, 2.8e-4 | 13.4 ms |
 | 14080 | 121.2 ms, 5.9e-3 | 93.7 ms, 2.8e-4 | |
 
+**Launch flags:** with `--fp16-text-enc --fp16-vae` in place of the bf16 ones the clip took 149.7 s instead of
+153.8: latent upscaler 3.5 → 0.9 s, audio VAE decode 1.75 → 0.85 s; Gemma's two encodes stayed at 11.0 and 5.9 s.
+PSNR 33.9 dB against the bf16-flag clip, audio correlation 0.988.
+
+**adaLN per frame:** when the video timestep differs per latent frame (image-to-video: the conditioned first frame),
+ComfyUI's `get_ada_values` expands each adaLN value to a [tokens, 4096] copy before it is used. The node keeps them
+per frame and broadcasts instead (same arithmetic, bit-identical block output): a stage-2 block 325 → 293 ms, stage 1
+72 → 65 ms (`bench_ltx_block.py 121 --int8 --attention sdpa16 --overlap`, default `--timestep frame`). In this
+text-to-video graph every token shares one timestep, the values are single vectors already, and the clip time did not
+change (`--timestep clip` benches that case).
+
 Flash and cuDNN SDPA have no sm_75 kernels. The node's `sdpa` mode passes fp32 q/k/v, which misses the tensor cores;
 `sdpa16` casts to fp16 first and runs in the same query chunks as `gemm16`, so `overlap_comm` works with it.
 

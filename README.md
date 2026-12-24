@@ -225,7 +225,9 @@ Replace the image, prompt and model file names with yours. Notes:
   linears.
 - **Launch flags:** the measurements ran ComfyUI with
   `--bf16-unet --bf16-text-enc --bf16-vae --disable-dynamic-vram --cache-lru 100`. `VAELoaderP100` overrides the VAE
-  dtype per graph.
+  dtype per graph. On Turing, which has no bf16 tensor cores, use `--fp16-text-enc --fp16-vae` instead: the latent
+  upscaler and the audio VAE follow that flag (3.5 → 0.9 s and 1.75 → 0.85 s per clip on a T10; the clip stayed
+  33.9 dB from the bf16 one). The Gemma encode took the same time either way.
 
 ## Tests
 
