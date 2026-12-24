@@ -142,6 +142,9 @@ class _Pool:
         self.alive = len(fns)     # workers that have not dropped out on OOM
         self.inflight = 0         # tiles taken and not yet finished (one may still come back on OOM)
         self.done_by = collections.Counter()
+        self.busy = collections.Counter()   # seconds each device spent on tiles (decode + copy to the output device)
+        self.t0 = time.time()
+        self.last = 0.0                     # when the last tile finished, from t0
         self.stop = False
         # grad / inference mode are thread-local: workers must run in the caller's (ComfyUI: inference_mode)
         self.modes = (torch.is_inference_mode_enabled(), torch.is_grad_enabled())
@@ -171,7 +174,14 @@ class _Pool:
         with on_card, torch.inference_mode(self.modes[0]), torch.set_grad_enabled(self.modes[1]):
             while (k := self._take()) is not None:
                 try:
-                    self.futs[k].set_result(fn(self.tiles[k]))
+                    t = time.time()
+                    r = fn(self.tiles[k])
+                    if dev.type == "cuda":
+                        torch.cuda.synchronize(dev)
+                    now = time.time()
+                    self.busy[str(dev)] += now - t
+                    self.last = max(self.last, now - self.t0)
+                    self.futs[k].set_result(r)
                     self.done_by[str(dev)] += 1
                 except torch.cuda.OutOfMemoryError as e:
                     log.warning("p100_vae_parallel: %s ran out of memory on tile %d; handing it to the other cards", dev, k)
@@ -257,9 +267,11 @@ def decode_tiled_parallel(vae, samples, devices, tile_x, tile_y, overlap, tile_t
         mm.soft_empty_cache()
     STATS.clear()
     STATS.update(devices=used, tiles=len(tiles), per_device=dict(pool.done_by),
-                 seconds=round(time.time() - t0, 1))
-    log.info("p100_vae_parallel: %d tiles on %s in %.1f s (%s)", len(tiles), ",".join(STATS["devices"]),
-             STATS["seconds"], STATS["per_device"])
+                 seconds=round(time.time() - t0, 1), busy={d: round(b, 1) for d, b in pool.busy.items()},
+                 last_tile=round(pool.last, 1))
+    log.info("p100_vae_parallel: %d tiles on %s in %.1f s (%s; cards busy %s s, last tile done at %.1f s)",
+             len(tiles), ",".join(STATS["devices"]), STATS["seconds"], STATS["per_device"],
+             "/".join(str(b) for b in STATS["busy"].values()), STATS["last_tile"])
     return vae.process_output(out).movedim(1, -1)
 
 
@@ -424,6 +436,9 @@ class VAEDecodeTiledMultiGPU:
                 "log2 of comfy_kitchen's eager na3d tile budget (0 = leave it; 22 = 1.7x faster LTX-2.5 decode on Pascal)"}),
             "p100_na3d": ("BOOLEAN", {"default": False, "tooltip":
                 "LTX-2.5: run the decoder's fp32 neighborhood attention through kernels/p100_na3d.cubin on sm < 80"}),
+            "tile_size_w": ("INT", {"default": 0, "min": 0, "max": 4096, "step": 32, "tooltip":
+                "tile width in pixels (0: tile_size); tile_size is then the height.  Lets one tile per card cover the "
+                "frame evenly (704x1280 on 2 cards with fused_blocks: tile_size 672, tile_size_w 704)"}),
             "fused_blocks": ("BOOLEAN", {"default": False, "tooltip":
                 "LTX-2.5, fp16 VAE on Turing, with p100_na3d: the decoder blocks' norms, RoPE and SiLU as fused "
                 "kernels (kernels/t10_vae.so), ~1.4x faster tiles, same accuracy as stock fp16"}),
@@ -435,19 +450,20 @@ class VAEDecodeTiledMultiGPU:
     DESCRIPTION = "VAEDecodeTiled with the tiles decoded on several GPUs at once (same tiles, same blend)."
 
     def decode(self, vae, samples, tile_size, overlap, temporal_size, temporal_overlap, devices, na_tile_budget=0,
-               p100_na3d=False, fused_blocks=False):
+               p100_na3d=False, fused_blocks=False, tile_size_w=0):
         _na = sys.modules.get("p100_na3d")
         with _na_budget(na_tile_budget), (_na.use_p100_na3d(p100_na3d) if _na is not None else contextlib.nullcontext()), \
                 t10_fused(fused_blocks and p100_na3d):
-            return self._decode(vae, samples, tile_size, overlap, temporal_size, temporal_overlap, devices)
+            return self._decode(vae, samples, tile_size, overlap, temporal_size, temporal_overlap, devices,
+                                tile_size_w or tile_size)
 
-    def _decode(self, vae, samples, tile_size, overlap, temporal_size, temporal_overlap, devices):
+    def _decode(self, vae, samples, tile_size, overlap, temporal_size, temporal_overlap, devices, tile_w):
         tp = sys.modules.get("p100_ltx_tp")   # LTXAVTensorParallel(release="at_decode") leaves its shards for us to free
         if tp is not None:
             tp.release_all()
         # the stock node's argument handling, verbatim (nodes.py VAEDecodeTiled.decode)
-        if tile_size < overlap * 4:
-            overlap = tile_size // 4
+        if min(tile_size, tile_w) < overlap * 4:
+            overlap = min(tile_size, tile_w) // 4
         if temporal_size < temporal_overlap * 2:
             temporal_overlap = temporal_overlap // 2
         tc = vae.temporal_compression_decode()
@@ -461,12 +477,12 @@ class VAEDecodeTiledMultiGPU:
         elif tc is None or vae.handles_tiling or latent.ndim != 5 or len(devs) < 2:
             ts = max(2, temporal_size // tc) if tc is not None else None
             to = max(1, min(ts // 2, temporal_overlap // tc)) if tc is not None else None
-            images = vae.decode_tiled(latent, tile_x=tile_size // c, tile_y=tile_size // c, overlap=overlap // c,
+            images = vae.decode_tiled(latent, tile_x=tile_size // c, tile_y=tile_w // c, overlap=overlap // c,
                                       tile_t=ts, overlap_t=to)
         else:
             ts = max(2, temporal_size // tc)
             to = max(1, min(ts // 2, temporal_overlap // tc))
-            images = decode_tiled_parallel(vae, latent, devs, tile_size // c, tile_size // c, overlap // c, ts, to)
+            images = decode_tiled_parallel(vae, latent, devs, tile_size // c, tile_w // c, overlap // c, ts, to)
         if len(images.shape) == 5:
             images = images.reshape(-1, images.shape[-3], images.shape[-2], images.shape[-1])
         return (images,)

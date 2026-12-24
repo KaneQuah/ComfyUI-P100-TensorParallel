@@ -475,6 +475,22 @@ its own queries, before its key loop). SiLU × up is one more kernel.
   come out 44.5 dB apart after SaveVideo's H.264 CRF 18 encode. As with the audio, compare decoded frames.
 - The tile now: stage 5 2.2 s, of which na3d 1.05 s and GEMMs ~0.75 s.
 
+**Decode tiles.** The 384/64 px tiles of a 704×1280 frame cover 25% more latent than the frame (8 tiles over
+24×46 latent pixels for 22×40). With the fused blocks a 672×704 px tile fits a T10 (10.9 GiB peak, against ~15 GiB
+with the stock blocks), and costs the same per pixel as a small one. `tile_size_w` (new, the tile width; `tile_size` is
+then the height) lets two such tiles cover the frame evenly, one per card: `tile_size=672, tile_size_w=704`. In the
+clip the decode pool took 11.5 s instead of 12.2 (decode node 13.8 → 13.1 s, with the cards ~4% slower). The cards
+were balanced (busy 10.0 and 10.4 s), and 1.1 s went on ComfyUI's CPU blend of the last tile. The example keeps 384 px
+tiles, which fit without the fused kernels.
+
+Tile size is not a quality lever. On a real clip, a 672×704 px region decoded in one piece and in 384/64 tiles is
+40.1 dB apart (max difference 0.25 of the range, 66% of 8-bit values differ). With one seam (two full-width tiles) it
+is 40.3 dB, with the same profile: rows next to the region's own top edge agree at 53-57 dB, and rows more than
+~200 px from it are at 37-39 dB. The decoder sees far: stage 1 alone is 4 blocks of 7-wide windows at 32 px per latent
+pixel (±380 px), and its windows shift inward at a tile edge as at a frame edge. So any tiling moves most of a tile.
+That is ~37 dB more than the fp16 and fused-block changes do (77 dB from the fp32 decode). An untiled decode of the
+frame would need ~22 GiB on one card.
+
 **8 s clip (193 frames) on two T10s**, the graph above with 193 frames: the same prompts, seeds and settings as the
 two-P100 example (`ltx25_t2v_2gpu_api.json`), apart from the Turing options. It fits in memory as it is
 (`ff_chunk_tokens=8192`). Against the two-P100 clip measured on 2026-12-13 ("Everything together" above):
