@@ -46,8 +46,10 @@ own block).
 Measured numbers: docs/results.md.  Opt-in: nothing changes unless a graph uses the node.
 """
 import contextlib
+import functools
 import importlib.util
 import logging
+import mmap
 import os
 import sys
 import threading
@@ -60,6 +62,7 @@ import torch.nn.functional as F
 import comfy.ldm.common_dit
 import comfy.ldm.modules.attention as cattn
 import comfy.model_management as mm
+import comfy.ops
 import comfy.patcher_extension
 import comfy.quant_ops
 from comfy.ldm.lightricks import av_model as ltxav
@@ -80,6 +83,7 @@ HOOK_MODE = os.environ.get("LTX_FP16_MODE_FILE")   # set by tools/ltx_fp16_hook.
 MIN_M = 256   # tools/ltx_fp16_hook.py MIN_M
 PREFETCH_BLOCKS = int(os.environ.get("LTX_TP_PREFETCH", "3"))   # build(): blocks read ahead of the builders (0: off)
 DIRECT_IO = os.environ.get("LTX_TP_DIRECT", "1") != "0"           # build(): read the blocks with O_DIRECT
+BUF_MODE = os.environ.get("LTX_TP_BUF", "pool")                   # build(): block buffers, see GGUFSource._buffer
 ATTNS = ("attn1", "attn2", "audio_attn1", "audio_attn2", "audio_to_video_attn", "video_to_audio_attn")
 TABLES = ("scale_shift_table", "audio_scale_shift_table", "prompt_scale_shift_table",
           "audio_prompt_scale_shift_table", "scale_shift_table_a2v_ca_audio", "scale_shift_table_a2v_ca_video")
@@ -207,6 +211,7 @@ class GGUFSource:
         self.r = GGUFReader(path)
         self.t = {t.name: t for t in self.r.tensors}
         self._views = {}   # tensor name -> its bytes in a block buffer (read_block), instead of the memmap
+        self._buf_of, self._pool = {}, []   # block buffer by its first tensor name; free buffers for reuse
 
     def read_block(self, i, fd, pool, chunk=16 << 20, align=4096):
         """Read block i's tensors into one host buffer with parallel preads (pool) and serve their slices from it
@@ -226,9 +231,14 @@ class GGUFSource:
                 ranges.append([o, end - o, 0])
         for k in range(1, len(ranges)):
             ranges[k][2] = ranges[k - 1][2] + ranges[k - 1][1]
-        raw = np.empty(ranges[-1][2] + ranges[-1][1] + align, np.uint8)
-        a0 = -raw.ctypes.data % align
-        buf = raw[a0:a0 + ranges[-1][2] + ranges[-1][1]]
+        need = ranges[-1][2] + ranges[-1][1]
+        if BUF_MODE == "numpy":
+            raw = np.empty(need + align, np.uint8)
+            a0 = -raw.ctypes.data % align
+            buf = raw[a0:a0 + need]
+        else:
+            buf = self._buffer(need)
+            self._buf_of[ts[0][1]] = buf
         size = os.fstat(fd).st_size
 
         def read(job):
@@ -249,12 +259,28 @@ class GGUFSource:
         self._views.update(views)
         return list(views)
 
+    def _buffer(self, n):
+        """A page-aligned host buffer of at least n bytes: a free one from the pool, else a new anonymous mmap.
+        Not numpy's allocator: numpy advises huge pages for large arrays, and a fault in such memory compacts RAM
+        first, which stalls for seconds when much of RAM is page-locked (TextEncoderLayerSplit pins Gemma's 24 GB).
+        Reused buffers fault in once per build instead of once per block."""
+        for k, b in enumerate(self._pool):
+            if len(b) >= n:
+                return self._pool.pop(k)
+        return mmap.mmap(-1, -(-n // mmap.PAGESIZE) * mmap.PAGESIZE)
+
     def drop(self, names=None):
         """Forget block buffers (all when names is None): slices come from the memmap again."""
         if names is None:
             self._views.clear()
-        for name in names or ():
+            self._buf_of.clear()
+            self._pool.clear()
+            return
+        for name in names:
             self._views.pop(name, None)
+        b = self._buf_of.pop(names[0], None) if names else None
+        if b is not None and BUF_MODE == "pool":
+            self._pool.append(b)
 
     def has(self, name):
         return name in self.t
@@ -678,8 +704,9 @@ class LTXTensorParallel:
             return
         self.shards, self._last, self._st = None, None, None
         mm.soft_empty_cache()
-        log.info("[p100_ltx_tp] released shards after %d forwards (%d fallback blocks)", STATS["forwards"],
-                 STATS["fallback"])
+        cc = getattr(self, "cond_cache", None)
+        log.info("[p100_ltx_tp] released shards after %d forwards (%d fallback blocks%s)", STATS["forwards"],
+                 STATS["fallback"], f"; text connector results reused {cc.hits}x" if cc is not None else "")
 
     def on_cleanup(self, *_):
         self._last, self._st = None, None
@@ -1329,6 +1356,76 @@ class LTXTensorParallel:
         return run
 
 
+_FP16_MAX_ROW = 32768.0
+
+
+def _linear16(mod, x):
+    """mod(x) with fp16 inputs and fp32 output (fp32 accumulation): a row whose values exceed fp16's range is scaled
+    into it first and the output scaled back, as in p100_te_split."""
+    x2 = x.reshape(-1, x.shape[-1])
+    s = (x2.abs().amax(1, keepdim=True) / _FP16_MAX_ROW).clamp_(min=1)
+    xh = (x2 / s).half()
+    if getattr(type(mod), "cast_bias_weight", None) is not None:      # ComfyUI-GGUF layers dequantize here
+        w, b = mod.cast_bias_weight(xh, dtype=torch.float16, bias_dtype=torch.float32)
+    else:
+        w, b = comfy.ops.cast_bias_weight(mod, xh, dtype=torch.float16, bias_dtype=torch.float32)
+    y = torch.ops.aten.mm.dtype(xh, w.t(), torch.float32).mul_(s)
+    if b is not None:
+        y += b
+    return y.reshape(*x.shape[:-1], y.shape[-1])
+
+
+class _CondCache:
+    """preprocess_text_embeds that remembers its last few results.  LTX-2.5's text connectors (8 transformer blocks
+    over 1024 tokens, ~4 TFLOP, run in fp32 on cards without bf16: ~0.9 s on a T10) turn each prompt into the
+    cross-attention context when a sampler starts, so the second stage of a two-stage graph repeats the first
+    stage's work on the same prompts.  A hit needs the same input tensor exactly; inputs and outputs are kept in RAM.
+    connector16: a miss runs the connectors' linears with fp16 inputs and fp32 output.  The linears are shared with
+    the model the node was given, so they are wrapped only for that call."""
+    def __init__(self, dm, connector16=False, n=4):
+        self.orig, self.n, self.items, self.hits = dm.preprocess_text_embeds, n, [], 0
+        self.lins = []
+        if connector16:
+            for name in ("video_embeddings_connector", "audio_embeddings_connector", "caption_projection",
+                         "audio_caption_projection"):
+                sub = getattr(dm, name, None)
+                if isinstance(sub, torch.nn.Module):
+                    self.lins += [m for m in sub.modules() if isinstance(m, torch.nn.Linear)]
+
+    @contextlib.contextmanager
+    def _fp16(self, dev):
+        if not self.lins or dev.type != "cuda":
+            yield
+            return
+        saved = [lin.__dict__.get("forward") for lin in self.lins]
+
+        def fwd(lin, orig, x, *a, **k):
+            return _linear16(lin, x) if x.dtype == torch.float32 and x.is_cuda and not a and not k else orig(x, *a, **k)
+        for lin in self.lins:
+            lin.forward = functools.partial(fwd, lin, lin.forward)
+        try:
+            yield
+        finally:
+            for lin, f in zip(self.lins, saved):
+                if f is None:
+                    del lin.forward
+                else:
+                    lin.forward = f
+
+    def __call__(self, context, unprocessed=False, **kw):
+        if kw:
+            return self.orig(context, unprocessed=unprocessed, **kw)
+        c = context.detach().cpu()
+        for ci, ui, out in self.items:
+            if ui == unprocessed and ci.shape == c.shape and ci.dtype == c.dtype and torch.equal(ci, c):
+                self.hits += 1
+                return out.to(context.device)
+        with self._fp16(context.device):
+            out = self.orig(context, unprocessed=unprocessed)
+        self.items = [(c, unprocessed, out.detach().cpu())] + self.items[:self.n - 1]
+        return out
+
+
 class _Null:
     def __enter__(self):
         return self
@@ -1380,6 +1477,10 @@ class LTXAVTensorParallel:
             "int8": (["off", "on"], {"default": "off"}),
             # comma-separated linears that stay 16F with int8 on (names: p100_ltx_tp.I8_LINEARS)
             "int8_skip": ("STRING", {"default": I8_SKIP_DEFAULT}),
+            # True: the text connectors' linears (the prompt -> cross-attention context step at each sampler's
+            # start, ~4 TFLOP per prompt) take fp16 inputs and return fp32, instead of ComfyUI's fp32 compute on
+            # cards without bf16 (Turing: tensor cores, ~5x faster GEMMs).  Their results are cached either way.
+            "connector16": ("BOOLEAN", {"default": False}),
         }}
 
     RETURN_TYPES = ("MODEL",)
@@ -1388,7 +1489,7 @@ class LTXAVTensorParallel:
     DESCRIPTION = "LTX-2.5 AV DiT split over several GPUs by heads/ffn (tensor parallel, NCCL all-reduce)."
 
     def apply(self, model, unet_name, devices, attention, linear16, reduce16, release, check_blocks, skip_blocks=True,
-              ff_chunk_tokens=0, overlap_comm=False, int8="off", int8_skip=I8_SKIP_DEFAULT):
+              ff_chunk_tokens=0, overlap_comm=False, int8="off", int8_skip=I8_SKIP_DEFAULT, connector16=False):
         dm = model.get_model_object("diffusion_model")
         if not isinstance(dm, ltxav.LTXAVModel):
             raise ValueError("LTXAVTensorParallel needs an LTX-2.x audio-video model")
@@ -1413,6 +1514,10 @@ class LTXAVTensorParallel:
                                ff_chunk_tokens=ff_chunk_tokens, overlap_comm=overlap_comm, int8=int8,
                                int8_skip=int8_skip)
         tp.blocks_dropped = skip
+        if hasattr(dm, "preprocess_text_embeds") and not any("embeddings_connector" in k or "caption_projection" in k
+                                                              for k in model.patches):
+            tp.cond_cache = _CondCache(m.get_model_object("diffusion_model"), connector16)
+            m.add_object_patch("diffusion_model.preprocess_text_embeds", tp.cond_cache)
         for i, blk in enumerate(dm.transformer_blocks):
             m.set_model_patch_replace(tp.patch(i, blk), "dit", "double_block", i)
         m.add_callback(comfy.patcher_extension.CallbacksMP.ON_CLEANUP, tp.on_cleanup)

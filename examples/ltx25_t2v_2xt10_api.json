@@ -37,7 +37,8 @@
       "ff_chunk_tokens": 8192,
       "overlap_comm": true,
       "int8": "on",
-      "int8_skip": "attn2.to_q"
+      "int8_skip": "attn2.to_q",
+      "connector16": true
     }
   },
   "clip": {
@@ -60,7 +61,8 @@
         0
       ],
       "compute": "fp16",
-      "keep_ram_copy": true
+      "keep_ram_copy": true,
+      "trim_padding": true
     }
   },
   "vae": {

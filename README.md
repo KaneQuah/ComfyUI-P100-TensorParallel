@@ -48,7 +48,7 @@ Across both setups:
 
 | | the P100 path as it is | with the Turing options |
 |---|---|---|
-| 5 s clip, 121 frames | 220 s | **93 s** (−58%) |
+| 5 s clip, 121 frames | 220 s | **90 s** (−59%); 77 s for a second clip in the same server |
 
 - **int8 linears** (`int8=on`): the video-side linears run on int8 tensor cores (CUTLASS, per-channel weight and
   per-token activation scales). Both sampling stages, shard build included, 108 → 93 s.
@@ -62,6 +62,9 @@ Across both setups:
 - **Shard build** read once per block with O_DIRECT instead of page faults: build 12 → 5 s, clip 116 → 109 s.
 - **`TextEncoderLayerSplit`**: Gemma's linears on fp16 tensor cores (ComfyUI runs text encoders in fp32), its
   projection on the card instead of the CPU, and no copy back to RAM before sampling. Clip 109 → 93 s.
+- **Smaller levers**: prompts no longer padded to 1024 tokens, the text connectors' results cached between the two
+  stages and their linears on fp16 tensor cores (`connector16`), Gemma reloaded from page-locked RAM straight to
+  each card. Clip 93 → 90 s; a second clip in the same server 85 → 77 s.
 - Same take: same subject, scene, light and motion, equally sharp. Against the fp16 clip with the same seeds, PSNR is
   ~18 dB because the sampler drifts (pose and expression differ). The VAE change alone is invisible: a decoded tile
   is 77 dB from the fp32 decode.
@@ -73,14 +76,14 @@ measurements, including a head-to-head with Raylight).
 
 | Node | What it does |
 |---|---|
-| `LTXAVTensorParallel` | Splits all 48 LTX-2.x audio-video blocks over N cards by attention heads and FFN columns. Shards are read straight from the Q8_0 GGUF. On Turing, `int8=on` and `attention="sdpa16"` use the int8 and fp16 tensor cores. |
+| `LTXAVTensorParallel` | Splits all 48 LTX-2.x audio-video blocks over N cards by attention heads and FFN columns. Shards are read straight from the Q8_0 GGUF. On Turing, `int8=on` and `attention="sdpa16"` use the int8 and fp16 tensor cores; `connector16` runs the text connectors' linears on fp16 tensor cores. The connectors' results are cached between sampling stages. |
 | `MiniMaxH3TensorParallel` | Splits all 50 MiniMax H3 blocks the same way. fp8 shards come from the safetensors file, and a plain LoRA is sliced along. |
 | `VAEDecodeTiledMultiGPU` | `VAEDecodeTiled`, with the same tiles decoded on several cards and blended by ComfyUI's own code. `p100_na3d=True` runs LTX-2.5's fp32 neighborhood attention through a fused Pascal kernel, so a 193-frame clip decodes in 75 s instead of 190 s on 2 cards. With an fp16 VAE on Turing it runs a tensor-core version: a 121-frame clip decodes in 18 s on two T10s. |
 | `VAEDecodeMultiGPU` | `VAEDecode`, with MiniMax H3's temporal chunks decoded on several cards. |
 | `MiniMaxH3P100Precision` | H3 on one Pascal card: fp32 residual stream, cuBLAS 16F attention and qkv/fc1, chunked MLP. |
 | `P100GemmAttention` | Any model's unmasked attention as cuBLAS COMPUTE_16F GEMMs (used for LTX). |
 | `VAELoaderP100` | Loads a VAE with an explicit device and dtype. bf16 is the slowest choice on Pascal; on Turing fp16 is the fast one. |
-| `TextEncoderLayerSplit` | CLIP in, CLIP out. Each layer of a multi-card text encoder runs on the card holding its weights; `compute="fp16"` runs its linears with fp16 inputs and fp32 output; `keep_ram_copy` makes the move back to RAM for the sampler free. Gemma's share of an LTX-2.5 clip on two T10s: ~29 → ~13 s. |
+| `TextEncoderLayerSplit` | CLIP in, CLIP out. Each layer of a multi-card text encoder runs on the card holding its weights; `compute="fp16"` runs its linears with fp16 inputs and fp32 output; `keep_ram_copy` makes the move back to RAM for the sampler free and the reload a page-locked copy straight to each card; `trim_padding` encodes LTX prompts without their 1024-token padding. Gemma's share of an LTX-2.5 clip on two T10s: ~29 → ~12 s cold (load and both encodes), 1.5 s for a new prompt in a warm server. |
 
 All nodes are opt-in: nothing changes unless a graph uses them.
 
@@ -270,7 +273,8 @@ GPU tests need the real weights, plus a video for the decode tests. Each script'
 - `tests/gpu_test_t10_int8.py`: the int8 GEMM and activation quantizer against exact references (Turing).
 - `tests/gpu_test_t10_fused.py`: the fused elementwise kernels against their ATen chains, and their speed (Turing).
 - `tests/gpu_test_te_split.py`: `TextEncoderLayerSplit` on two cards: each layer runs where its weights are, same
-  result as one card, fp16 linears against fp64, and the move back to RAM swaps pointers instead of copying.
+  result as one card, fp16 linears against fp64, the move back to RAM swaps pointers instead of copying, and a
+  reload goes from page-locked RAM straight to the card DisTorch2 assigned.
 
 Benchmarks: `bench/bench_comm.py` (P2P correctness and bandwidth, NCCL all-reduce) and `bench/bench_attn.py`
 (16F GEMM attention and linears against SDPA on one card).

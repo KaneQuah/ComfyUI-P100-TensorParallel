@@ -1,5 +1,6 @@
 """GPU checks for p100_te_split (two CUDA devices): layers run where their weights are with the same result as on one
-card, fp16 linears against fp32, an input in RAM for a weight on a card, and keep_ram's pointer swap.
+card, fp16 linears against fp32, an input in RAM for a weight on a card, keep_ram's pointer swap, and loads from
+the page-locked RAM copy straight to the card DisTorch2 assigned.
     COMFYUI_DIR=... python tests/gpu_test_te_split.py"""
 import os
 import sys
@@ -69,9 +70,16 @@ x[0, 5] *= 3e4                                     # a row beyond fp16's range
 ref = enc.double()(x.double()).float()
 enc.half()
 
-kept = T.keep_ram(enc)
+class FakePatcher:                                 # what _assigned reads from a DisTorch2 ModelPatcher
+    patches = {}
+
+
+patcher = FakePatcher()
+kept, pinned = T.keep_ram(enc, patcher)
 check("keep_ram covers every weight", kept == sum(t.numel() * t.element_size() for t in
                                                   (*enc.parameters(), *enc.buffers())), f"{kept} bytes")
+check("the RAM copy is page-locked", pinned == kept and enc.layers[0].up._te_split_pinned
+      and enc.layers[0].up._te_split_ram["weight"].is_pinned(), f"{pinned} bytes")
 ram_ptrs = {n: p.data_ptr() for n, p in enc.named_parameters()}
 
 enc.to("cuda:0")
@@ -113,6 +121,29 @@ enc.to("cuda:0")
 again = enc(x.cuda(0)).float()
 check("reloaded encoder gives the same result", torch.equal(again, sixteen) or torch.allclose(again, sixteen),
       f"max diff {(again - sixteen).abs().max().item():.1e}")
+
+enc.to("cpu")
+assign = {f"layers.{i}.{n}": "cuda:0" if i < 4 else "cuda:1" for i in range(8) for n in ("up", "down")}
+assign["proj"] = "cuda:0"
+patcher._distorch_cached_assignments = {"block_assignments": assign}
+first = {}
+for name, m in enc.named_modules():               # DisTorch2's load loop: every module to the compute card, then on
+    if name in assign:
+        m.to("cuda:0")
+        first[name] = str(m.weight.device)
+        if assign[name] != "cuda:0":
+            m.to(assign[name])
+check("a load goes straight to the assigned card", first == assign,
+      str(sorted(n for n in assign if first[n] != assign[n])))
+check("the cards hold the RAM weights",
+      all(torch.equal(m.weight.cpu(), m._te_split_ram["weight"]) for n, m in enc.named_modules() if n in assign))
+loaded = enc(x.cuda(0)).float()
+check("same result after that load", torch.equal(loaded, sixteen),
+      f"max diff {(loaded - sixteen).abs().max().item():.1e}")
+enc.to("cpu")
+patcher.patches = {"layers.5.up.weight": []}       # weight patches are applied on the compute card first
+enc.layers[5].up.to("cuda:0")
+check("a module with weight patches loads where it is asked to", str(enc.layers[5].up.weight.device) == "cuda:0")
 
 print("PASS" if not fails else f"{fails} FAILED")
 sys.exit(1 if fails else 0)

@@ -21,10 +21,19 @@ keep_ram_copy: ComfyUI loads a text encoder into RAM, moves it to the cards to e
 (a fresh copy) as soon as the sampler needs the cards: ~7 s for Gemma's 24 GB, with the cards idle.  This keeps the
 RAM tensors the encoder was loaded with, and a move back to RAM points each weight at its RAM tensor again instead of
 copying it.  Peak RAM is the same: the encoder sits in RAM during sampling either way; it now also stays there
-while it encodes.
+while it encodes.  The kept tensors are page-locked (within ComfyUI's pinned-memory budget), and a move to the cards
+copies each module straight to the card DisTorch2 assigned it, asynchronously: DisTorch2 itself loads every module
+onto the compute card and then moves half of them on to the other card, from pageable memory (3.4 s for Gemma on two
+T10s, every clip; ~1 s this way).
+
+trim_padding (LTX-2 / LTX-2.5 only): ComfyUI's LTX tokenizer left-pads every prompt to 1024 tokens.  Gemma masks the
+padding out of attention, its RoPE depends only on relative positions, and the LTX encoder keeps only the prompt's own
+tokens of the output; so encoding without the padding gives the same conditioning (to rounding), at the cost of the
+prompt's tokens instead of 1024.
 """
 import functools
 import logging
+import weakref
 
 import torch
 
@@ -100,32 +109,100 @@ def _linear16(mod, orig, x, *args, **kwargs):
     return y.view(*x.shape[:-1], y.shape[-1]).to(home)
 
 
+def _assigned(mod):
+    """The device DisTorch2 assigned mod to in the load it is running (None if unknown, or if the module has weight
+    patches, which DisTorch applies on the compute card before moving the module on)."""
+    where = getattr(mod, "_te_split_where", None)
+    p = where[0]() if where else None
+    if p is None:
+        return None
+    name = where[1]
+    if any(k.startswith(name + ".") for k in getattr(p, "patches", {})):
+        return None
+    d = (getattr(p, "_distorch_cached_assignments", None) or {}).get("block_assignments", {}).get(name)
+    return torch.device(str(d)) if d is not None else None
+
+
 def _apply_keep(mod, orig, fn, recurse=True):
-    """mod._apply with moves to RAM served from mod's kept RAM tensors (see keep_ram_copy)."""
+    """mod._apply with moves served from mod's kept RAM tensors (see keep_ram_copy).  A move to RAM points each
+    tensor at its RAM copy.  A move from RAM to a card copies each RAM tensor (pinned: asynchronously) straight to the
+    device DisTorch2 assigned the module, which loads every module onto the compute card first and then moves those
+    assigned elsewhere on: one copy instead of two, and both cards fill at once."""
     ram = mod._te_split_ram
     own = [(k, t) for k, t in (*mod._parameters.items(), *mod._buffers.items()) if t is not None]
-    if ram and own and own[0][1].device.type != "cpu":
-        to = fn(torch.empty(0, dtype=own[0][1].dtype))   # where this move sends tensors: a CPU probe stays put
-        if to.device.type == "cpu":
+    if ram and own:
+        t0 = own[0][1]
+        to = fn(torch.empty(0, dtype=t0.dtype))   # where this move sends tensors: a CPU probe tells
+        if t0.device.type != "cpu" and to.device.type == "cpu":
             for k, t in own:
                 c = ram.get(k)
                 if c is not None and c.shape == t.shape and c.dtype == fn(torch.empty(0, dtype=t.dtype)).dtype:
                     t.data = c
+        elif (t0.device.type == "cpu" and to.device.type == "cuda" and to.dtype == t0.dtype
+              and all(k in ram and t.data_ptr() == ram[k].data_ptr() for k, t in own)):
+            dev = _assigned(mod) or to.device
+            if dev.type in ("cuda", "cpu"):
+                if dev.type == "cuda":
+                    pinned = getattr(mod, "_te_split_pinned", False)
+                    for k, t in own:
+                        t.data = ram[k].to(dev, non_blocking=pinned)
+                if recurse:
+                    for c in mod.children():
+                        c._apply(fn)
+                return orig(lambda t: t if t.device == dev else fn(t), recurse=False)
     return orig(fn, recurse)
 
 
-def keep_ram(model):
-    """Keep each module's RAM weights of `model` (as loaded) for _apply_keep.  Only modules whose weights are all in
-    RAM now are covered; returns the bytes kept."""
-    n = 0
-    for m in model.modules():
+def _pin(tensors):
+    """Page-lock tensors (portable: every card can copy from them asynchronously) within ComfyUI's pinned-memory
+    budget, counted in it; returns the ones pinned."""
+    import comfy.model_management as mm
+    budget = getattr(mm, "MAX_PINNED_MEMORY", -1) - getattr(mm, "TOTAL_PINNED_MEMORY", 0)
+    done = []
+    for t in tensors:
+        n = t.numel() * t.element_size()
+        if n == 0 or n > budget or not t.is_contiguous() or t.is_pinned():
+            continue
+        if torch.cuda.cudart().cudaHostRegister(t.data_ptr(), n, 1) == 0:
+            done.append(t)
+            budget -= n
+    if done:
+        mm.TOTAL_PINNED_MEMORY += sum(t.numel() * t.element_size() for t in done)
+    return done
+
+
+def _unpin(tensors):
+    import comfy.model_management as mm
+    for t in tensors:
+        torch.cuda.cudart().cudaHostUnregister(t.data_ptr())
+    mm.TOTAL_PINNED_MEMORY -= sum(t.numel() * t.element_size() for t in tensors)
+
+
+def keep_ram(model, patcher=None, pin=True):
+    """Keep each module's RAM weights of `model` (as loaded) for _apply_keep, page-locked if `pin` and CUDA allow.
+    Only modules whose weights are all in RAM now are covered.  `patcher` (the ModelPatcher over `model`) lets moves
+    go straight to the card DisTorch2 assigns.  Returns (bytes kept, bytes pinned)."""
+    n, kept = 0, []
+    pref = weakref.ref(patcher) if patcher is not None else None
+    for name, m in model.named_modules():
         own = {k: t for k, t in (*m._parameters.items(), *m._buffers.items()) if t is not None}
         if not own or hasattr(m, "_te_split_ram") or any(t.device.type != "cpu" for t in own.values()):
             continue
         m._te_split_ram = {k: t.data for k, t in own.items()}
+        if pref is not None:
+            m._te_split_where = (pref, name)
         m._apply = functools.partial(_apply_keep, m, m._apply)
         n += sum(t.numel() * t.element_size() for t in own.values())
-    return n
+        kept.append(m)
+    if not (pin and kept and torch.cuda.is_available()):
+        return n, 0
+    pinned = _pin([t for m in kept for t in m._te_split_ram.values()])
+    ids = {id(t) for t in pinned}
+    for m in kept:
+        m._te_split_pinned = all(id(t) in ids for t in m._te_split_ram.values())
+    if pinned:
+        weakref.finalize(model, _unpin, pinned)
+    return n, sum(t.numel() * t.element_size() for t in pinned)
 
 
 def install(model, compute16=True, min_layers=8):
@@ -150,6 +227,19 @@ def install(model, compute16=True, min_layers=8):
     return n
 
 
+def no_padding(clip):
+    """Stop the LTX tokenizer padding prompts to 1024 tokens; returns the old minimum length, or None if this
+    tokenizer is not one whose padding is masked and trimmed (see the module docstring)."""
+    tok = clip.tokenizer
+    if not type(tok).__name__.startswith("LTXAV"):
+        return None
+    inner = getattr(tok, getattr(tok, "clip", ""), None)
+    if inner is None or not getattr(inner, "pad_left", False) or getattr(inner, "min_length", 1) <= 1:
+        return None
+    old, inner.min_length = inner.min_length, 1
+    return old
+
+
 class TextEncoderLayerSplit:
     """CLIP in, the same CLIP out, with its transformer layers running where their weights are."""
 
@@ -161,18 +251,26 @@ class TextEncoderLayerSplit:
                                          "fp32: ComfyUI's own fp32 activations"}),
                              "keep_ram_copy": ("BOOLEAN", {"default": True, "tooltip":
                                                "keep the encoder's RAM weights while it is on the cards, so moving it "
-                                               "back to RAM for the sampler costs no copy"})}}
+                                               "back to RAM for the sampler costs no copy"}),
+                             "trim_padding": ("BOOLEAN", {"default": True, "tooltip":
+                                              "LTX-2 / LTX-2.5: encode only the prompt's tokens instead of padding "
+                                              "them to 1024 (the padding is masked and cut afterwards: same result)"})}}
 
     RETURN_TYPES = ("CLIP",)
     FUNCTION = "apply"
     CATEGORY = "multigpu"
     DESCRIPTION = __doc__
 
-    def apply(self, clip, compute="fp16", keep_ram_copy=True):
+    def apply(self, clip, compute="fp16", keep_ram_copy=True, trim_padding=True):
         n = install(clip.cond_stage_model, compute == "fp16")
-        kept = keep_ram(clip.cond_stage_model) if keep_ram_copy else 0
+        kept, pinned = keep_ram(clip.cond_stage_model, clip.patcher) if keep_ram_copy else (0, 0)
+        if trim_padding:
+            old = no_padding(clip)
+            if old is not None:
+                log.info("[p100_te_split] prompts are no longer padded to %d tokens", old)
         log.info("[p100_te_split] %d text encoder layers run on the card holding their weights; linears %s; "
-                 "RAM copy kept: %.1f GiB", n, "fp16 in, fp32 out" if compute == "fp16" else "fp32", kept / 2**30)
+                 "RAM copy kept: %.1f GiB (%.1f GiB page-locked)", n,
+                 "fp16 in, fp32 out" if compute == "fp16" else "fp32", kept / 2**30, pinned / 2**30)
         if n == 0:
             log.warning("[p100_te_split] no transformer layer list found; the text encoder runs as before")
         return (clip,)

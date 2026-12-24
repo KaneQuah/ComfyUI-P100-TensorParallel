@@ -402,7 +402,45 @@ with an illegal memory access on the TP node's first forward.
 | `attention="int8"` | 132.7 |
 | fused elementwise kernels | 115.8 |
 | shard build from block buffers | 109.1 |
-| `TextEncoderLayerSplit` | **93.0** |
+| `TextEncoderLayerSplit` | 93.0 |
+| prompt padding trimmed, text connectors cached and fp16, Gemma reloaded from page-locked RAM | **89.7** (hotter cards: 1102 MHz average against 1157) |
+
+**Smaller levers.** A timing hook on ComfyUI's load, unload and conditioning calls (card-synchronized) accounted
+for the time outside the sampler steps and the decode. Four changes:
+
+- **Prompt padding** (`trim_padding` on `TextEncoderLayerSplit`). ComfyUI's LTX tokenizer left-pads every prompt
+  to 1024 tokens; Gemma masks the padding out of attention, its RoPE sees only relative positions, and the encoder
+  keeps only the prompt's tokens of the output. Without the padding a prompt encodes in 0.47 s instead of 1.83. In
+  fp32, trimmed against padded differs by 1.4e-5 and 2.8e-6 (rounding). The fp16 encode trimmed is 3.1e-4 and 2.2e-4
+  from ComfyUI's fp32 padded encode, closer than the padded fp16 encode was (7.4e-4 and 2.5e-4).
+- **Text connectors.** The step that turns a prompt into the cross-attention context (8 + 8 transformer blocks
+  over 1024 tokens, padded with learned registers, so the trim does not shorten them) runs when each sampler
+  starts, for each prompt: 4 × 0.93 s per clip, in fp32 on Turing. `LTXAVTensorParallel` now caches its results, so
+  stage 2 reuses stage 1's (the video frames are identical to the clip without the cache), and `connector16` runs
+  its linears with fp16 inputs and fp32 output: 0.93 → 0.42 s, the context 7e-5 from fp32, the same take (30 dB).
+  Together 3.7 → 0.8 s per clip.
+- **Gemma reload.** The sampler evicts Gemma, so every clip, warm or cold, loads it again. DisTorch2 loads each
+  module onto the compute card from pageable memory, then moves those assigned to the other card on: 3.4 s.
+  `keep_ram_copy` now page-locks the kept RAM copy (1.6–2.1 s, once per load of the encoder) and copies each module
+  straight to its assigned card, asynchronously, so both cards fill at once: 1.1 s.
+- **Shard build buffers.** With 24 GB page-locked, the build's read slowed from 4.3 to 12.5 s in the clip (not in
+  a standalone read, without the clip's memory pressure). numpy advises huge pages for large arrays; with the
+  cgroup near its cap and a third of RAM unmovable, each fault in a new block buffer compacted memory (the host's
+  compaction stall count climbs during a clip). The reader now reuses a few anonymous-mmap buffers: read 5.2 s,
+  shards identical to the memmap's (1836 tensors over 9 blocks, read windows 1 and 3).
+
+Cold clip 93.0 → 89.7 s, with the cards ~5% slower in the new run (1102 against 1157 MHz average SM clock); a
+second clip in the same server with a new prompt 85.2 → 77.1 s at the same clocks (1090 and 1102 MHz). The changes
+that leave values alone check out exactly: the cache, page-locking and the buffer pool give bit-identical video
+frames. Not changed: 0.7 s emptying the CUDA cache when stage 1 starts (ComfyUI's `free_memory`), 2.3 s loading
+the sampler's model (1.1 s warm), 2.0 s loading the VAE (cold server only), 2.1 s encoding the mp4. Moving the
+sampler's 2.65 GB of non-block weights from RAM to `cuda:1` changed nothing: the connectors are compute-bound and
+the per-step adaLN tables are small.
+
+The audio of two runs whose video frames are identical still differs (~32 dB): the vocoder's transposed
+convolutions run nondeterministic cuDNN algorithms (2e-5 between decodes of one latent, identical with
+`torch.backends.cudnn.deterministic`), and the AAC encoder turns that into coding-noise-sized differences. Compare
+clips by their video frames.
 
 **8 s clip (193 frames) on two T10s**, the graph above with 193 frames: the same prompts, seeds and settings as the
 two-P100 example (`ltx25_t2v_2gpu_api.json`), apart from the Turing options. It fits in memory as it is
