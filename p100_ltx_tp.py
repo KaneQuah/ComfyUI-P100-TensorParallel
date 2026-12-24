@@ -383,6 +383,27 @@ def _i8_chunks(q, k, v, out, mq, scale):
         yield
 
 
+def _i8_chunks_pre(qf, k, v, out, mq, scale):
+    """_i8_chunks with q already normed, roped and laid out by t10_int8.norm_rope: qf is flat fp16 holding a
+    contiguous [1, H, len, D] block per query chunk of mq rows."""
+    import comfy_kitchen
+    s, h, d = out.shape
+    for q0 in range(0, s, mq):
+        q1 = min(s, q0 + mq)
+        o = comfy_kitchen.int8_attention(qf[q0 * h * d:q1 * h * d].view(1, h, q1 - q0, d), k, v, scale=scale)
+        out[q0:q1] = o[0].transpose(0, 1)
+        yield
+
+
+def _rot_ok(pe, m):
+    """a split-half rope table _pe made that t10_int8.norm_rope can read for m rows (or no rope)"""
+    if pe is None:
+        return True
+    rot, split = pe
+    return (bool(split) and rot.dtype == torch.float32 and rot.is_contiguous() and rot.shape[0] == 1
+            and rot.shape[1] == m)
+
+
 class LTXTensorParallel:
     def __init__(self, source, devices, spec, *, attention="gemm16", linear16="auto", reduce16=True, release="at_decode",
                  blocks=None, keep_model=None, check_blocks=(), comm=None, ff_chunk_tokens=0, overlap_comm=False,
@@ -433,6 +454,12 @@ class LTXTensorParallel:
                 self.int8_names, self.I8 = set(), None
         self.lin8 = bool(self.int8_names)
         self._q8c = {}                # int8: the last two quantized inputs per card (q/k/v/gate share theirs)
+        self._q8seed = []             # (x2, int8, scales) made with x2 by a fused adaLN, cached at the next sub-layer
+        # fused elementwise kernels (t10_int8): adaLN + quantize, bias-gelu + quantize, head gate + quantize, q/k norm
+        # + rope into the attention layout, gated residual from the all-reduced fp16 partial.  With int8 only;
+        # LTX_TP_FUSED=0 turns them off (A/B runs)
+        self.fused = (self.lin8 and os.environ.get("LTX_TP_FUSED", "1") != "0"
+                      and all(self.I8.fused_available(d) for d in self.devs))
 
     # ---------- build / release ----------
     def _make_room(self):
@@ -615,15 +642,16 @@ class LTXTensorParallel:
         return torch.cuda.device(d) if d.type == "cuda" else _Null()
 
     # ---------- linear / attention primitives ----------
-    def _lin(self, x, sh, bias=None, partial=False, out=None, m_gate=None):
+    def _lin(self, x, sh, bias=None, partial=False, out=None, m_gate=None, f16=False):
         """x [..., K] -> [..., N] like the fp16 hook (16F iff lin16 and M >= 256).  partial=True: no bias, and the 16F
         result stays fp16 when reduce16 (the caller all-reduces it).  Row chunks of one layer (overlap_comm) pass
         the layer's whole M as m_gate, so every chunk takes the path the whole layer would, and out= a contiguous
-        slice of the layer's output buffer (the GEMM writes straight into it when the dtypes agree)."""
+        slice of the layer's output buffer (the GEMM writes straight into it when the dtypes agree).  f16: an int8
+        linear returns fp16 with the bias added in the GEMM's fp32 epilogue (the other paths ignore it)."""
         k = x.shape[-1]
         m = x.numel() // k
         if self.lin8 and isinstance(sh, _I8) and (m_gate or m) >= MIN_M and x.is_cuda:
-            return self._lin8(x, sh, bias, partial, out, m, k)
+            return self._lin8(x, sh, bias, partial, out, m, k, f16)
         if self.lin16 and (m_gate or m) >= MIN_M and x.is_cuda:
             wt = sh.w16().t().contiguous()
             n = wt.shape[1]
@@ -644,35 +672,101 @@ class LTXTensorParallel:
             y = out
         return y
 
-    def _lin8(self, x, sh, bias, partial, out, m, k):
+    def _lin8(self, x, sh, bias, partial, out, m, k, f16=False):
         """_lin on int8 tensor cores: per-token int8 x, int32 sums, scales in the epilogue, fp16 store.  Returns what
         the 16F path would: fp16 for a reduce16 partial (written straight into out= when it is fp16), else fp32
-        with the bias added in fp32."""
+        with the bias added in fp32 (f16: fp16, bias in the epilogue)."""
         x2 = x.reshape(m, k)
         if x2.stride(1) != 1 or x2.dtype not in (torch.float32, torch.float16):
             x2 = x2.float().contiguous()
-        # q, k, v and the gate quantize the same input: reuse it.  The cache holds x2 itself, so its memory cannot
-        # be handed to another tensor while cached; it is emptied at the start of every attention / FFN sub-layer,
-        # whose inputs are not changed in place (inference tensors have no version counter to check)
+        xq, xs = self._q8(x2)
+        y = self._gemm8(xq, xs, sh, bias, partial, out, f16)
+        return out if out is not None else y.view(*x.shape[:-1], sh.n)
+
+    def _q8(self, x2):
+        """x2 [M, K] -> (int8 [M, K], fp32 [M]).  q, k, v and the gate quantize the same input, and overlap_comm's row
+        chunks are row ranges of a sub-layer's input: a cached entry serves x2 itself or any row range of it.  The
+        cache holds x2, so its memory cannot be handed to another tensor while cached; it is reset at the start of
+        every attention / FFN sub-layer (_q8_reset), whose inputs are not changed in place (inference tensors have
+        no version counter to check)."""
         cache = self._q8c.setdefault(x2.device, [])
+        es = x2.element_size()
         for src, xq, xs in cache:
-            if (src.data_ptr() == x2.data_ptr() and src.shape == x2.shape and src.stride() == x2.stride()
-                    and src.dtype == x2.dtype):
-                break
-        else:
-            xq, xs = self.I8.quant_rows(x2)
-            cache.insert(0, (x2, xq, xs))
-            del cache[2:]
+            if src.dtype != x2.dtype or src.shape[1] != x2.shape[1] or src.stride() != x2.stride():
+                continue
+            off, rb = x2.data_ptr() - src.data_ptr(), src.stride(0) * es
+            if off < 0 or off % rb:
+                continue
+            r0 = off // rb
+            if r0 + x2.shape[0] <= src.shape[0]:
+                return (xq, xs) if r0 == 0 and x2.shape[0] == src.shape[0] else \
+                    (xq[r0:r0 + x2.shape[0]], xs[r0:r0 + x2.shape[0]])
+        xq, xs = self.I8.quant_rows(x2)
+        cache.insert(0, (x2, xq, xs))
+        del cache[2:]
+        return xq, xs
+
+    def _q8_reset(self):
+        """a new sub-layer: drop the cache, take in what fused adaLN quantized for it"""
+        self._q8c.clear()
+        for x2, xq, xs in self._q8seed:
+            self._q8c.setdefault(x2.device, []).insert(0, (x2, xq, xs))
+        self._q8seed = []
+
+    def _gemm8(self, xq, xs, sh, bias, partial, out, f16=False):
+        """the int8 GEMM of _lin8 on quantized rows; out= a [.., rows, N] buffer slice.  Returns [rows, N]."""
+        m = xq.shape[0]
         if partial and self.reduce16:
             direct = out is not None and out.dtype == torch.float16
             y = self.I8.gemm(xq, xs, sh.q, sh.s, None, torch.float16, out=out.view(m, sh.n) if direct else None)
         else:
-            y = self.I8.gemm(xq, xs, sh.q, sh.s, bias, torch.float32)
-        y = y.view(*x.shape[:-1], sh.n)
+            y = self.I8.gemm(xq, xs, sh.q, sh.s, bias, torch.float16 if f16 and not partial else torch.float32)
         if out is not None and y.data_ptr() != out.data_ptr():
-            out.copy_(y)
-            y = out
+            out.view(m, sh.n).copy_(y)
+            y = out.view(m, sh.n)
         return y
+
+    def _adaln_v(self, x, scale, shift):
+        """_adaln for the video stream.  Fused: one pass that also quantizes the result for the int8 linears that
+        read it (seeded into the cache of the next sub-layer)."""
+        if self.fused and x.is_cuda and x.dim() == 3 and x.shape[0] == 1 and x.dtype == torch.float32:
+            r = self.I8.adaln_q8(x.view(-1, x.shape[-1]), scale, shift)
+            if r is not None:
+                self._q8seed.append(r)
+                return r[0].view(x.shape)
+        return _adaln(x, scale, shift)
+
+    def _attn_proj(self, sdk, name, x, o16, out=None, m_gate=None):
+        """o16 [1, r, hl*dh] fp16 attention rows -> the out projection's partial.  Gated per head by 2*sigmoid(gate(x))
+        when the block has the gate; fused (gate and quantization in one pass) when the out projection is int8."""
+        r, w = o16.shape[1], o16.shape[2]
+        osh, gate = sdk[f"{name}.out"], f"{name}.gate" in sdk
+        gl = self._lin(x, sdk[f"{name}.gate"], sdk[f"{name}.gate.b"], m_gate=m_gate) if gate else None
+        if self.fused and isinstance(osh, _I8) and (m_gate or r) >= MIN_M and o16.is_cuda:
+            hq, hs = (self.I8.headgate_q8(o16.view(r, w), gl.reshape(r, -1).float()) if gate
+                      else self.I8.quant_rows(o16.view(r, w)))
+            return self._gemm8(hq, hs, osh, None, True, out).view(1, r, -1)
+        o = o16.float()
+        if gate:
+            hl = gl.shape[-1]
+            o = (o.view(1, r, hl, w // hl) * (2.0 * torch.sigmoid(gl)).unsqueeze(-1)).view(1, r, w)
+        return self._lin(o, osh, partial=True, out=out, m_gate=m_gate)
+
+    def _ff_hidden8(self, x, sdk, name, m_gate=None):
+        """the FFN's up projection and gelu on int8, quantized for the down projection: (int8, scales), or None when
+        the fused path does not apply"""
+        proj, down = sdk[f"{name}.proj"], sdk[f"{name}.down"]
+        k = x.shape[-1]
+        m = x.numel() // k
+        if not (self.fused and isinstance(proj, _I8) and isinstance(down, _I8) and (m_gate or m) >= MIN_M
+                and x.is_cuda):
+            return None
+        x2 = x.reshape(m, k)
+        if x2.stride(1) != 1 or x2.dtype not in (torch.float32, torch.float16):
+            x2 = x2.float().contiguous()
+        xq, xs = self._q8(x2)
+        h = self.I8.gemm(xq, xs, proj.q, proj.s, sdk[f"{name}.proj.b"], torch.float16)
+        return self.I8.gelu_q8(h)
 
     def _part_dtype(self, m, x, sh=None):
         """dtype of a row-split linear's partial output for a layer of m rows (what _lin(partial=True) returns)."""
@@ -709,27 +803,47 @@ class LTXTensorParallel:
         self._start_comm(fn, parts)
         self._join_comm()
 
-    def _reduce_out(self, parts, bias):
+    def _reduce_out(self, parts, bias, res=None):
         self._sync_comm(self.comm.all_reduce, parts)
-        return self._post(parts, bias)
+        return self._post(parts, bias, res)
 
-    def _post(self, parts, bias):
+    def _post(self, parts, bias, res=None):
+        """per card: the all-reduced partial + bias (fp32).  res: per card (x, gate) to apply it to instead, in place:
+        x += gate * (partial + bias) (gate None: x += ...), in one pass where the fused kernel takes the layout;
+        returns None then."""
         out = []
         for k in range(self.n):
             with self._dev(k):
+                if res is not None:
+                    x, g = res[k]
+                    if self.fused and x.is_cuda and self.I8.resid_(x.view(-1, x.shape[-1]),
+                                                                    parts[k].view(-1, parts[k].shape[-1]), bias[k], g):
+                        continue
                 y = parts[k].float() if parts[k].dtype != torch.float32 else parts[k]
                 if bias[k] is not None:
                     y = y + bias[k]
-                out.append(y)
-        return out
+                if res is None:
+                    out.append(y)
+                elif g is None:
+                    x.add_(y)
+                else:
+                    _addcmul_(x, y, g)
+        return None if res is not None else out
 
-    def _attention(self, i, name, xs, ctxs, masks, q_pes, k_pes, to, module):
+    def _attention(self, i, name, xs, ctxs, masks, q_pes, k_pes, to, module, res=None):
         """One CrossAttention split by heads.  xs: per-card query input [B, S, Dq]; ctxs: per-card kv input (None =
-        self-attention); masks/q_pes/k_pes per card.  Returns per-card full outputs (fp32, out bias added)."""
+        self-attention); masks/q_pes/k_pes per card.  Returns per-card full outputs (fp32, out bias added), or with
+        res (per card (x, gate)) applies them to x as _post does and returns None."""
         heads, dh, eps = self.spec["attn"][name]
         hl, w = heads // self.n, heads * dh // self.n
         sd = self.shards[i]
-        self._q8c.clear()
+        nk0 = (xs[0] if ctxs is None else ctxs[0]).shape[1]
+        if (self.attention == "int8" and self.fused and name in I8_ATTN and xs[0].shape[0] == 1 and xs[0].is_cuda
+                and all(m is None for m in masks) and _int8_attention_ok(xs[0].device)
+                and all(_rot_ok(p, xs[0].shape[1]) for p in q_pes)
+                and all(_rot_ok(p if p is not None else q, nk0) for p, q in zip(k_pes, q_pes))):
+            return self._attention_i8(i, name, xs, ctxs, q_pes, k_pes, res)
+        self._q8_reset()
         qs, ks, vs, ss = [], [], [], []
         for k in range(self.n):
             with self._dev(k):
@@ -786,8 +900,60 @@ class LTXTensorParallel:
                     outs.append(o)
                     gens.append(None)
         qs = ks = vs = ss = None
+        return self._attn_out(i, name, xs, outs, gens, hl, dh, res)
+
+    def _attention_i8(self, i, name, xs, ctxs, q_pes, k_pes, res):
+        """_attention for attention="int8" with the fused kernels: q / k / v leave their linears as fp16 (int8: bias
+        in the epilogue), q_norm / k_norm, rope and the attention layout take one pass (t10_int8.norm_rope; q in
+        the query chunks _i8_chunks_pre reads), then comfy_kitchen's int8 attention."""
+        heads, dh, eps = self.spec["attn"][name]
+        hl, w = heads // self.n, heads * dh // self.n
+        sd = self.shards[i]
+        self._q8_reset()
+        qs, ks, vs, ss = [], [], [], []
+        for k in range(self.n):
+            with self._dev(k):
+                x, c = xs[k], (xs[k] if ctxs is None else ctxs[k])
+                q = self._lin(x, sd[k][f"{name}.to_q"], sd[k][f"{name}.to_q.b"], f16=True).reshape(-1, w)
+                kk = self._lin(c, sd[k][f"{name}.to_k"], sd[k][f"{name}.to_k.b"], f16=True).reshape(-1, w)
+                v = self._lin(c, sd[k][f"{name}.to_v"], sd[k][f"{name}.to_v.b"], f16=True)
+                s2 = torch.empty(q.shape[0] + kk.shape[0], device=q.device, dtype=torch.float32)
+                self.I8.sumsq(q, s2[:q.shape[0]])
+                self.I8.sumsq(kk, s2[q.shape[0]:])
+                qs.append(q)
+                ks.append(kk)
+                vs.append(v)
+                ss.append(s2)
+        self._sync_comm(self.comm.all_reduce, ss)       # q_norm / k_norm span all heads
+        inner = heads * dh
+        outs, gens = [], []
+        for k in range(self.n):
+            with self._dev(k):
+                q, kk, v = qs[k], ks[k], vs[k]
+                s, nk = q.shape[0], kk.shape[0]
+                mq = min(self.P.GEMM_MQ, s)
+                wq, wk = sd[k][f"{name}.qn"], sd[k][f"{name}.kn"]
+                pe, kpe = q_pes[k], k_pes[k]
+                if pe is not None and kpe is None and s == nk:     # self-attention: one launch, one read of the table
+                    qf, kf = self.I8.norm_rope([q, kk], [ss[k][:s], ss[k][s:]], [wq, wk], pe[0], hl, dh, [mq, nk],
+                                               inner, eps)
+                else:      # as _attention: no rope without pe; k takes kpe, else pe
+                    kp = (kpe if kpe is not None else pe) if pe is not None else None
+                    qf = self.I8.norm_rope([q], [ss[k][:s]], [wq], pe[0] if pe is not None else None, hl, dh, [mq],
+                                           inner, eps)[0]
+                    kf = self.I8.norm_rope([kk], [ss[k][s:]], [wk], kp[0] if kp is not None else None, hl, dh, [nk],
+                                           inner, eps)[0]
+                o = torch.empty(s, hl, dh, device=q.device, dtype=torch.float16)
+                outs.append(o)
+                gens.append(_i8_chunks_pre(qf, kf.view(1, hl, nk, dh), _bhsd16(v, hl, dh), o, mq, dh ** -0.5))
+        qs = ks = vs = ss = None
+        return self._attn_out(i, name, xs, outs, gens, hl, dh, res)
+
+    def _attn_out(self, i, name, xs, outs, gens, hl, dh, res):
+        """run the attention generators, then the (gated) out projection and its all-reduce"""
+        sd = self.shards[i]
         if self._ov_now and all(g is not None for g in gens):
-            return self._attn_out_overlapped(i, name, xs, outs, gens, hl, dh)
+            return self._attn_out_overlapped(i, name, xs, outs, gens, hl, dh, res)
         live = [k for k, g in enumerate(gens) if g is not None]
         while live:                    # round-robin: one query chunk per card per turn keeps all cards fed
             for k in list(live):
@@ -801,15 +967,17 @@ class LTXTensorParallel:
             with self._dev(k):
                 o = outs[k]
                 b, s = xs[k].shape[0], xs[k].shape[1]
-                o = o.view(1, s, hl * dh).float() if gens[k] is not None else o
-                if f"{name}.gate" in sd[k]:
-                    gl = self._lin(xs[k], sd[k][f"{name}.gate"], sd[k][f"{name}.gate.b"])
-                    o = (o.view(b, s, hl, dh) * (2.0 * torch.sigmoid(gl)).unsqueeze(-1)).view(b, s, hl * dh)
-                parts.append(self._lin(o, sd[k][f"{name}.out"], partial=True))
+                if gens[k] is not None:     # fp16 [S, hl, dh] from the fast paths
+                    parts.append(self._attn_proj(sd[k], name, xs[k], o.view(1, s, hl * dh)))
+                else:
+                    if f"{name}.gate" in sd[k]:
+                        gl = self._lin(xs[k], sd[k][f"{name}.gate"], sd[k][f"{name}.gate.b"])
+                        o = (o.view(b, s, hl, dh) * (2.0 * torch.sigmoid(gl)).unsqueeze(-1)).view(b, s, hl * dh)
+                    parts.append(self._lin(o, sd[k][f"{name}.out"], partial=True))
                 bias.append(sd[k][f"{name}.out.b"])
-        return self._reduce_out(parts, bias)
+        return self._reduce_out(parts, bias, res)
 
-    def _attn_out_overlapped(self, i, name, xs, outs, gens, hl, dh):
+    def _attn_out_overlapped(self, i, name, xs, outs, gens, hl, dh, res=None):
         """overlap_comm with every card on the gemm16 / sdpa16 path: after each query chunk of attention (all cards),
         its rows
         go through the gate and the row-split out projection into one buffer per card, and that slice's all-reduce
@@ -830,19 +998,15 @@ class LTXTensorParallel:
                     next(gens[k])
             for k in range(self.n):
                 with self._dev(k):
-                    o = outs[k][q0:q1].reshape(1, q1 - q0, hl * dh).float()
-                    if f"{name}.gate" in sd[k]:
-                        gl = self._lin(xs[k][:, q0:q1], sd[k][f"{name}.gate"], sd[k][f"{name}.gate.b"], m_gate=s)
-                        o = (o.view(1, q1 - q0, hl, dh) * (2.0 * torch.sigmoid(gl)).unsqueeze(-1)).view(
-                            1, q1 - q0, hl * dh)
-                    self._lin(o, sd[k][f"{name}.out"], partial=True, out=bufs[k][:, q0:q1], m_gate=s)
+                    self._attn_proj(sd[k], name, xs[k][:, q0:q1], outs[k][q0:q1].reshape(1, q1 - q0, hl * dh),
+                                    out=bufs[k][:, q0:q1], m_gate=s)
             self._start_comm(self.comm.all_reduce, [b[:, q0:q1] for b in bufs])
         for g in gens:                       # every chunk was taken: run the generators to their end
             next(g, None)
         self._join_comm()
-        return self._post(bufs, [sd[k][f"{name}.out.b"] for k in range(self.n)])
+        return self._post(bufs, [sd[k][f"{name}.out.b"] for k in range(self.n)], res)
 
-    def _ff_overlapped(self, i, name, xs):
+    def _ff_overlapped(self, i, name, xs, res=None):
         """overlap_comm: the FFN on row chunks (ff_chunk_tokens, else OVERLAP_ROWS), every card's down projection of
         a chunk written into one buffer per card and all-reduced on the comm streams while the next chunk runs."""
         sd = self.shards[i]
@@ -858,20 +1022,24 @@ class LTXTensorParallel:
             s1 = min(s, s0 + c)
             for k in range(self.n):
                 with self._dev(k):
-                    h = F.gelu(self._lin(xs[k][:, s0:s1], sd[k][f"{name}.proj"], sd[k][f"{name}.proj.b"], m_gate=s),
-                               approximate="tanh")
-                    self._lin(h, sd[k][f"{name}.down"], partial=True, out=bufs[k][:, s0:s1], m_gate=s)
-                    del h
+                    hq = self._ff_hidden8(xs[k][:, s0:s1], sd[k], name, m_gate=s)
+                    if hq is not None:
+                        self._gemm8(*hq, sd[k][f"{name}.down"], None, True, bufs[k][:, s0:s1])
+                    else:
+                        h = F.gelu(self._lin(xs[k][:, s0:s1], sd[k][f"{name}.proj"], sd[k][f"{name}.proj.b"],
+                                             m_gate=s), approximate="tanh")
+                        self._lin(h, sd[k][f"{name}.down"], partial=True, out=bufs[k][:, s0:s1], m_gate=s)
+                    del hq
             self._start_comm(self.comm.all_reduce, [b[:, s0:s1] for b in bufs])
         self._join_comm()
-        return self._post(bufs, [sd[k][f"{name}.down.b"] for k in range(self.n)])
+        return self._post(bufs, [sd[k][f"{name}.down.b"] for k in range(self.n)], res)
 
-    def _ff(self, i, name, xs):
+    def _ff(self, i, name, xs, res=None):
         """FFN split by columns.  With ff_chunk_tokens set and more tokens than that, the up/gelu/down runs on row
         chunks of at most ff_chunk_tokens, so the [tokens, inner/n] hidden never exists whole (long stage-2 clips)."""
-        self._q8c.clear()
+        self._q8_reset()
         if self._ov_now and xs[0].shape[0] == 1:
-            return self._ff_overlapped(i, name, xs)
+            return self._ff_overlapped(i, name, xs, res)
         sd = self.shards[i]
         parts, bias = [], []
         for k in range(self.n):
@@ -881,14 +1049,19 @@ class LTXTensorParallel:
                 spans = [(0, s)] if not c or s <= c else [(s0, min(s, s0 + c)) for s0 in range(0, s, c)]
                 outs = []
                 for s0, s1 in spans:
-                    h = F.gelu(self._lin(x[..., s0:s1, :], sd[k][f"{name}.proj"], sd[k][f"{name}.proj.b"]),
-                               approximate="tanh")
-                    outs.append(self._lin(h, sd[k][f"{name}.down"], partial=True))
-                    del h
+                    hq = self._ff_hidden8(x[..., s0:s1, :], sd[k], name)
+                    if hq is not None:
+                        outs.append(self._gemm8(*hq, sd[k][f"{name}.down"], None, True, None).view(
+                            *x.shape[:-2], s1 - s0, -1))
+                    else:
+                        h = F.gelu(self._lin(x[..., s0:s1, :], sd[k][f"{name}.proj"], sd[k][f"{name}.proj.b"]),
+                                   approximate="tanh")
+                        outs.append(self._lin(h, sd[k][f"{name}.down"], partial=True))
+                    del hq
                 parts.append(outs[0] if len(outs) == 1 else torch.cat(outs, dim=-2))
                 bias.append(sd[k][f"{name}.down.b"])
                 del outs
-        return self._reduce_out(parts, bias)
+        return self._reduce_out(parts, bias, res)
 
     # ---------- the block (mirrors BasicAVTransformerBlock.forward) ----------
     def _unsupported(self, args):
@@ -939,35 +1112,33 @@ class LTXTensorParallel:
                 prep = each(lambda k, s, d: (
                     _ada(d[tab], bsz, s[tkey], slice(6, 9)),
                     (d[ptab][None, None] + s[pkey].reshape(bsz, s[pkey].shape[1], 2, -1)).unbind(dim=2)))
-                xin = each(lambda k, s, d: _adaln(s[xkey], prep[k][0][1], prep[k][0][0]))
+                xin = each(lambda k, s, d: (self._adaln_v if xkey == "vx" else _adaln)(s[xkey], prep[k][0][1],
+                                                                                       prep[k][0][0]))
                 ctx = each(lambda k, s, d: s[ckey] * (1 + prep[k][1][1]) + prep[k][1][0])
             else:
                 xin = each(lambda k, s, d: comfy.ldm.common_dit.rms_norm(s[xkey]))
                 ctx = [s[ckey] for s in st]
-            y = self._attention(i, name, xin, ctx, [s["attention_mask"] for s in st], none, none, to,
-                                getattr(module, name))
-            each(lambda k, s, d: _fv(s[xkey], prep[k][0][2]).add_(_fv(y[k], prep[k][0][2]) * prep[k][0][2])
-                 if xadaln else s[xkey].add_(y[k]))
+            self._attention(i, name, xin, ctx, [s["attention_mask"] for s in st], none, none, to,
+                            getattr(module, name), res=[(s[xkey], prep[k][0][2] if xadaln else None)
+                                                        for k, s in enumerate(st)])
 
         if run_vx:
             ada = each(lambda k, s, d: _ada(d["scale_shift_table"], bsz, s["v_timestep"], slice(0, 2)))
-            xin = each(lambda k, s, d: _adaln(s["vx"], ada[k][1], ada[k][0]))
-            y = self._attention(i, "attn1", xin, None, [_to(sam, d) for d in self.devs],
-                                [s["v_pe"] for s in st], none, to, module.attn1)
-            each(lambda k, s, d: _addcmul_(s["vx"], y[k], _ada(d["scale_shift_table"], bsz, s["v_timestep"],
-                                                               slice(2, 3))[0]))
-            del xin, y, ada
+            xin = each(lambda k, s, d: self._adaln_v(s["vx"], ada[k][1], ada[k][0]))
+            self._attention(i, "attn1", xin, None, [_to(sam, d) for d in self.devs], [s["v_pe"] for s in st], none,
+                            to, module.attn1, res=each(lambda k, s, d: (
+                                s["vx"], _ada(d["scale_shift_table"], bsz, s["v_timestep"], slice(2, 3))[0])))
+            del xin, ada
             text_xattn("attn2", "vx", "v_context", "scale_shift_table", "prompt_scale_shift_table", "v_timestep",
                        "v_prompt_timestep")
 
         if run_ax:
             ada = each(lambda k, s, d: G(None, d["audio_scale_shift_table"], bsz, s["a_timestep"], slice(0, 2)))
             xin = each(lambda k, s, d: comfy.ldm.common_dit.rms_norm(s["ax"]) * (1 + ada[k][1]) + ada[k][0])
-            y = self._attention(i, "audio_attn1", xin, None, none, [s["a_pe"] for s in st], none, to,
-                                module.audio_attn1)
-            each(lambda k, s, d: s["ax"].addcmul_(y[k], G(None, d["audio_scale_shift_table"], bsz, s["a_timestep"],
-                                                          slice(2, 3))[0]))
-            del xin, y, ada
+            self._attention(i, "audio_attn1", xin, None, none, [s["a_pe"] for s in st], none, to, module.audio_attn1,
+                            res=each(lambda k, s, d: (s["ax"], G(None, d["audio_scale_shift_table"], bsz,
+                                                                 s["a_timestep"], slice(2, 3))[0])))
+            del xin, ada
             text_xattn("audio_attn2", "ax", "a_context", "audio_scale_shift_table", "audio_prompt_scale_shift_table",
                        "a_timestep", "a_prompt_timestep")
 
@@ -979,44 +1150,41 @@ class LTXTensorParallel:
                                s["a_cross_scale_shift_timestep"])[:2]
                     sv, hv = _ada(d["scale_shift_table_a2v_ca_video"][:4, :], bsz,
                                   s["v_cross_scale_shift_timestep"])[:2]
-                    return _adaln(s["vx"], sv, hv), axn[k] * (1 + sa) + ha
+                    return self._adaln_v(s["vx"], sv, hv), axn[k] * (1 + sa) + ha
                 xs = each(prep_a2v)
-                y = self._attention(i, "audio_to_video_attn", [x[0] for x in xs], [x[1] for x in xs], none,
-                                    [s["v_cross_pe"] for s in st], [s["a_cross_pe"] for s in st], to,
-                                    module.audio_to_video_attn)
-                each(lambda k, s, d: _addcmul_(s["vx"], y[k], _ada(d["scale_shift_table_a2v_ca_video"][4:, :], bsz,
-                                                                   s["v_cross_gate_timestep"])[0]))
-                del xs, y
+                self._attention(i, "audio_to_video_attn", [x[0] for x in xs], [x[1] for x in xs], none,
+                                [s["v_cross_pe"] for s in st], [s["a_cross_pe"] for s in st], to,
+                                module.audio_to_video_attn, res=each(lambda k, s, d: (s["vx"], _ada(
+                                    d["scale_shift_table_a2v_ca_video"][4:, :], bsz, s["v_cross_gate_timestep"])[0])))
+                del xs
             if run_v2a:
                 def prep_v2a(k, s, d):
                     sa, ha = G(None, d["scale_shift_table_a2v_ca_audio"][:4, :], bsz,
                                s["a_cross_scale_shift_timestep"])[2:4]
                     sv, hv = _ada(d["scale_shift_table_a2v_ca_video"][:4, :], bsz,
                                   s["v_cross_scale_shift_timestep"])[2:4]
-                    return axn[k] * (1 + sa) + ha, _adaln(s["vx"], sv, hv)
+                    return axn[k] * (1 + sa) + ha, self._adaln_v(s["vx"], sv, hv)
                 xs = each(prep_v2a)
-                y = self._attention(i, "video_to_audio_attn", [x[0] for x in xs], [x[1] for x in xs], none,
-                                    [s["a_cross_pe"] for s in st], [s["v_cross_pe"] for s in st], to,
-                                    module.video_to_audio_attn)
-                each(lambda k, s, d: s["ax"].addcmul_(y[k], G(None, d["scale_shift_table_a2v_ca_audio"][4:, :], bsz,
-                                                              s["a_cross_gate_timestep"])[0]))
-                del xs, y
+                self._attention(i, "video_to_audio_attn", [x[0] for x in xs], [x[1] for x in xs], none,
+                                [s["a_cross_pe"] for s in st], [s["v_cross_pe"] for s in st], to,
+                                module.video_to_audio_attn, res=each(lambda k, s, d: (s["ax"], G(
+                                    None, d["scale_shift_table_a2v_ca_audio"][4:, :], bsz,
+                                    s["a_cross_gate_timestep"])[0])))
+                del xs
             del axn
 
         if run_vx:
             ada = each(lambda k, s, d: _ada(d["scale_shift_table"], bsz, s["v_timestep"], slice(3, 5)))
-            xin = each(lambda k, s, d: _adaln(s["vx"], ada[k][1], ada[k][0]))
-            y = self._ff(i, "ff", xin)
-            each(lambda k, s, d: _addcmul_(s["vx"], y[k], _ada(d["scale_shift_table"], bsz, s["v_timestep"],
-                                                               slice(5, 6))[0]))
-            del xin, y, ada
+            xin = each(lambda k, s, d: self._adaln_v(s["vx"], ada[k][1], ada[k][0]))
+            self._ff(i, "ff", xin, res=each(lambda k, s, d: (
+                s["vx"], _ada(d["scale_shift_table"], bsz, s["v_timestep"], slice(5, 6))[0])))
+            del xin, ada
         if run_ax:
             ada = each(lambda k, s, d: G(None, d["audio_scale_shift_table"], bsz, s["a_timestep"], slice(3, 5)))
             xin = each(lambda k, s, d: comfy.ldm.common_dit.rms_norm(s["ax"]) * (1 + ada[k][1]) + ada[k][0])
-            y = self._ff(i, "audio_ff", xin)
-            each(lambda k, s, d: s["ax"].addcmul_(y[k], G(None, d["audio_scale_shift_table"], bsz, s["a_timestep"],
-                                                          slice(5, 6))[0]))
-            del xin, y, ada
+            self._ff(i, "audio_ff", xin, res=each(lambda k, s, d: (
+                s["ax"], G(None, d["audio_scale_shift_table"], bsz, s["a_timestep"], slice(5, 6))[0])))
+            del xin, ada
 
         self._last = vx0
         if chk is not None:

@@ -213,7 +213,9 @@ Replace the image, prompt and model file names with yours. Notes:
   projection in row chunks on a second CUDA stream while the next chunk computes. Outputs are bit-identical. On two
   cards behind the chipset it makes a stage-2 block 8% faster; stage 1 is too short to gain.
 - **`int8`** on the LTX node (default off; Turing only) keeps the video-side linears as int8 weights with one scale
-  per output channel and runs them on int8 tensor cores, with each token's activations quantized on the fly. Audio
+  per output channel and runs them on int8 tensor cores, with each token's activations quantized on the fly. It
+  also turns on fused elementwise kernels (adaLN, gelu, gates, q/k norm and rope each fused with the int8
+  quantization or layout that follows; `LTX_TP_FUSED=0` turns them off). Audio
   linears stay as they are. **`int8_skip`** names linears to leave at 16F: the default `attn2.to_q` (text-attention
   queries) has outlier channels, and int8 gives it 0.16 relative error against 0.002 at 16F.
 - **`attention`** on the LTX node: `gemm16` (default; cuBLAS 16F GEMMs and the row-softmax kernel, the P100 choice),

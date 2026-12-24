@@ -167,15 +167,15 @@ def main():
                     recs.append((label, d.index, e0, e1))
         return R()
 
-    def lin(x, sh, bias=None, partial=False):
+    def lin(x, sh, bias=None, partial=False, **kw):
         k = x.shape[-1]
         m = x.numel() // k
         if tp.lin8 and isinstance(sh, tpm._I8) and m >= tpm.MIN_M and x.is_cuda:
             with rng(ctx[0] + ".lin.int8", [x.device]):
-                return lin0(x, sh, bias, partial)
-        if not (tp.lin16 and m >= tpm.MIN_M and x.is_cuda):
+                return lin0(x, sh, bias, partial, **kw)
+        if not (tp.lin16 and m >= tpm.MIN_M and x.is_cuda) or kw.get("out") is not None:
             with rng(ctx[0] + ".lin32", [x.device]):
-                return lin0(x, sh, bias, partial)
+                return lin0(x, sh, bias, partial, **kw)
         with rng(ctx[0] + ".lin.dequant", [x.device]):
             wt = sh.w16().t().contiguous()
         n = wt.shape[1]
@@ -197,18 +197,18 @@ def main():
         with rng(ctx[0] + ".allreduce", [p.device for p in parts]):
             return ar0(parts)
 
-    def attention(i, name, *a):
+    def attention(i, name, *a, **kw):
         ctx[0] = "vself" if name == "attn1" else ("text" if name in ("attn2", "audio_attn2") else
                                                    ("aself" if name == "audio_attn1" else "avcross"))
         with rng(ctx[0] + ".total", devs):
-            r = attn0(i, name, *a)
+            r = attn0(i, name, *a, **kw)
         ctx[0] = "other"
         return r
 
-    def ff(i, name, xs):
+    def ff(i, name, xs, **kw):
         ctx[0] = "vff" if name == "ff" else "aff"
         with rng(ctx[0] + ".total", devs):
-            r = ff0(i, name, xs)
+            r = ff0(i, name, xs, **kw)
         ctx[0] = "other"
         return r
 

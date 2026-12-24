@@ -336,6 +336,22 @@ nothing, so they stay `sdpa16`. Block time 284 → 221 ms (stage 1 63 → 58). C
 132.7 s, stage 2 48.5 → 36.4 s (a step 15.3 → 11.4 s; more than the block bench predicts, the cards hold higher
 clocks under the cap). Same take, 20.0 dB against the `sdpa16` clip, audio correlation 0.962.
 
+**Fused elementwise kernels** (`kernels/t10_int8/t10_fused.cu`, on whenever `int8=on`; `LTX_TP_FUSED=0` turns them
+off). A profile of the stage-2 block put ~95 ms of its card time in ATen elementwise chains, each pass reading and
+writing a [14080, 4096] fp32 tensor. Five kernels replace the chains; one call each at stage-2 size on one T10:
+
+| | ATen | fused |
+|---|---|---|
+| adaLN (rms_norm, × (1 + scale), + shift) and the int8 quantization of the result | 6.97 ms | 1.82 ms |
+| FFN bias + gelu + int8 quantization (bias moved into the GEMM epilogue) | 9.03 ms | 1.09 ms |
+| all-reduced fp16 partial → fp32, + bias, × gate, + residual | 4.97 ms | 1.92 ms |
+| q / k: sums of squares, norm, rope, fp16 in the attention layout | 15.75 ms | 2.43 ms |
+| attention output × per-head gate, int8 quantization | (new) | |
+
+Block (`--attention int8 --overlap --timestep clip`): stage 2 215 → 153 ms, stage 1 58 → 43 ms; block update error
+against fp32 attention 6.20e-3 → 6.21e-3 (unchanged). Clip 132.7 → 115.8 s: a stage-1 step 3.0 → 2.1 s, a stage-2
+step 11.4 → 8.0 s. Same take, 20.3 dB against the unfused clip, audio correlation 0.989.
+
 Flash and cuDNN SDPA have no sm_75 kernels. The node's `sdpa` mode passes fp32 q/k/v, which misses the tensor cores;
 `sdpa16` casts to fp16 first and runs in the same query chunks as `gemm16`, so `overlap_comm` works with it.
 
