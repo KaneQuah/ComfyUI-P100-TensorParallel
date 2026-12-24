@@ -48,8 +48,19 @@
       "device": "cuda:0",
       "virtual_vram_gb": 0.0,
       "donor_device": "cpu",
-      "expert_mode_allocations": "cuda:0,11gb;cuda:1,11gb;cpu,*",
+      "expert_mode_allocations": "cuda:0,12gb;cuda:1,13gb;cpu,*",
       "eject_models": false
+    }
+  },
+  "tes": {
+    "class_type": "TextEncoderLayerSplit",
+    "inputs": {
+      "clip": [
+        "clip",
+        0
+      ],
+      "compute": "fp16",
+      "keep_ram_copy": true
     }
   },
   "vae": {
@@ -71,7 +82,7 @@
     "inputs": {
       "text": "A lighthouse keeper in a yellow raincoat stands on a rocky shore at dusk, waves crashing behind him. He turns to the camera and says: \"The light has to stay on tonight.\" Wind and surf, distant gulls.",
       "clip": [
-        "clip",
+        "tes",
         0
       ]
     }
@@ -81,7 +92,7 @@
     "inputs": {
       "text": "blur, distortion, flicker, text, watermark",
       "clip": [
-        "clip",
+        "tes",
         0
       ]
     }

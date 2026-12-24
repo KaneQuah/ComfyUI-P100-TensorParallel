@@ -48,13 +48,20 @@ Across both setups:
 
 | | the P100 path as it is | with the Turing options |
 |---|---|---|
-| 5 s clip, 121 frames | 220 s | **153 s** (−30%) |
+| 5 s clip, 121 frames | 220 s | **93 s** (−58%) |
 
 - **int8 linears** (`int8=on`): the video-side linears run on int8 tensor cores (CUTLASS, per-channel weight and
   per-token activation scales). Both sampling stages, shard build included, 108 → 93 s.
 - **fp16 VAE with a tensor-core neighborhood-attention kernel** (`kernels/t10_na3d.cu`): decode 60 → 18 s.
 - **`attention="sdpa16"`**: torch's memory-efficient SDPA on fp16 instead of 16F GEMMs, 9% faster per block and ~20×
-  more accurate. Sampling 93 → 84 s.
+  more accurate. Sampling 93 → 84 s. Clip 153 s at this point.
+- **`attention="int8"`**: comfy_kitchen's int8 attention (SageAttention-style) for the video self and text
+  attentions, 3× faster than `sdpa16` there. Clip 149 → 133 s.
+- **Fused elementwise kernels** (`kernels/t10_int8/t10_fused.cu`): adaLN, gelu, gates, q/k norm and rope, each fused
+  with the int8 quantization or layout that follows. Clip 133 → 116 s.
+- **Shard build** read once per block with O_DIRECT instead of page faults: build 12 → 5 s, clip 116 → 109 s.
+- **`TextEncoderLayerSplit`**: Gemma's linears on fp16 tensor cores (ComfyUI runs text encoders in fp32), its
+  projection on the card instead of the CPU, and no copy back to RAM before sampling. Clip 109 → 93 s.
 - Same take: same subject, scene, light and motion, equally sharp. Against the fp16 clip with the same seeds, PSNR is
   ~18 dB because the sampler drifts (pose and expression differ). The VAE change alone is invisible: a decoded tile
   is 77 dB from the fp32 decode.
@@ -73,6 +80,7 @@ measurements, including a head-to-head with Raylight).
 | `MiniMaxH3P100Precision` | H3 on one Pascal card: fp32 residual stream, cuBLAS 16F attention and qkv/fc1, chunked MLP. |
 | `P100GemmAttention` | Any model's unmasked attention as cuBLAS COMPUTE_16F GEMMs (used for LTX). |
 | `VAELoaderP100` | Loads a VAE with an explicit device and dtype. bf16 is the slowest choice on Pascal; on Turing fp16 is the fast one. |
+| `TextEncoderLayerSplit` | CLIP in, CLIP out. Each layer of a multi-card text encoder runs on the card holding its weights; `compute="fp16"` runs its linears with fp16 inputs and fp32 output; `keep_ram_copy` makes the move back to RAM for the sampler free. Gemma's share of an LTX-2.5 clip on two T10s: ~29 → ~13 s. |
 
 All nodes are opt-in: nothing changes unless a graph uses them.
 
@@ -260,6 +268,9 @@ GPU tests need the real weights, plus a video for the decode tests. Each script'
 - `tests/gpu_test_t10_na3d.py`: the fp16 tensor-core version (Turing) on the same cases, and its speed against the fp32
   kernel.
 - `tests/gpu_test_t10_int8.py`: the int8 GEMM and activation quantizer against exact references (Turing).
+- `tests/gpu_test_t10_fused.py`: the fused elementwise kernels against their ATen chains, and their speed (Turing).
+- `tests/gpu_test_te_split.py`: `TextEncoderLayerSplit` on two cards: each layer runs where its weights are, same
+  result as one card, fp16 linears against fp64, and the move back to RAM swaps pointers instead of copying.
 
 Benchmarks: `bench/bench_comm.py` (P2P correctness and bandwidth, NCCL all-reduce) and `bench/bench_attn.py`
 (16F GEMM attention and linears against SDPA on one card).

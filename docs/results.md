@@ -262,8 +262,9 @@ kernel built for sm_75):
 | VAE decode (8 tiles, 4 per card) | ~60 | ~60 | 38.7 | 18.2 | 18.0 |
 | whole clip | 220 | 205 | 179 | 163 | **153** |
 
-The rest (~22 s Gemma text encode, ~8 s upscale, ~22 s model loads, audio decode and mp4) was not changed. Stage
-times move ±1-3 s between runs of the same settings (the cards' clocks follow temperature under the power cap).
+The rest (~22 s Gemma text encode, ~8 s upscale, ~22 s model loads, audio decode and mp4) was not changed in this
+table; the text encoder and the shard build come later in this section. Stage times move ±1-3 s between runs of the
+same settings (the cards' clocks follow temperature under the power cap).
 
 **One block, per card** (`bench/bench_ltx_block.py 121 --int8 [--attention sdpa16] [--stage1]`, ms):
 
@@ -362,6 +363,46 @@ block's buffer once both cards have their shard; there is no page cache to recla
 byte-identical. 48 blocks from a cold cache, outside ComfyUI: 10.4 → 4.7 s (reading the blocks into buffers through
 the page cache instead: 6.0 s). In the clip: build 11.9 → 5.3 s, clip 115.8 → 109.1 s. `LTX_TP_DIRECT=0` reads
 through the page cache, `LTX_TP_PREFETCH=0` goes back to the memmap.
+
+**Gemma text encoder** (`TextEncoderLayerSplit`, `p100_te_split.py`). Gemma 4 12B in fp16 is 24.4 GiB; DisTorch2 kept
+11 GB on each card and 2.4 GB in RAM. A clip spent ~29 s on it: load 6 s, first encode 10.3 s (4.2 s of it moving the
+weights to the cards), second encode 5.8 s, and ~7 s copying it back to RAM at the start of stage 1 with the cards
+idle. Three causes:
+
+- ComfyUI runs every text encoder with fp32 activations (`sd1_clip` passes `dtype=float32`), so the linears cast
+  their fp16 weights to fp32 and run fp32 GEMMs, without tensor cores: a profile put ~3.7 s of the 5.8 s in the 48
+  layers' GPU time. The node runs the encoder's linears with fp16 inputs and fp32 output (fp32 accumulation,
+  `torch.mm`'s `out_dtype`), scaling any row past fp16's range into it first. At Gemma's MLP shapes that is 5-7×
+  faster (2e-4 relative error per GEMM).
+- LTX-2.5 moves the Gemma output back to the card only where bf16 is supported (`lt.py`). On Turing it stays in RAM,
+  so ComfyUI copied the 2.3 GB projection (all 49 layer outputs, 188160 features, to 6144) to RAM on every prompt
+  and ran it on the CPU: 1.3 s. The node sends the input to the weights' card instead.
+- Unloading for the sampler copies the encoder back to RAM. The node keeps the RAM tensors the encoder was loaded
+  with, and the move back points each weight at them again: no copy. Peak RAM is unchanged (the encoder sat in RAM
+  during sampling before too).
+
+The node also runs each layer on the card that holds its weights (DisTorch2 runs all of them on one card and copies
+the other card's layers over on every prompt). With fp32 activations that alone changed nothing (5.81 → 5.75 s per
+encode, the copies hid behind the compute); with fp16 linears it keeps them out of the way, and with every layer on a
+card (allocation `cuda:0,12gb;cuda:1,13gb;cpu,*`) nothing streams from RAM. Second encode 5.85 → 1.83 s,
+first 10.3 → 5.9 s, stage 1 34.5 → 27.3 s; clip 109.1 → 93.0 s. In one server, a second clip with a new prompt: 85 s. The
+conditioning against the fp32 encode: relative error 2.5e-4 (prompt) and 7.4e-4 (negative), cosine 1.0. The clip is the
+same take, 22.4 dB against the fp32-encoder clip (the sampler's divergence again).
+
+ComfyUI's dynamic VRAM (on by default; these runs use `--disable-dynamic-vram`) crashes in its allocator (aimdo)
+with an illegal memory access on the TP node's first forward.
+
+**The clip after each change**, with the fp16 flags from the launch notes:
+
+| | clip (s) |
+|---|---|
+| all of the table above (`sdpa16`) | 153 |
+| `--fp16-text-enc --fp16-vae` | 149.7 |
+| per-frame adaLN values (no change for text-to-video: one timestep for the whole clip) | 148.8 |
+| `attention="int8"` | 132.7 |
+| fused elementwise kernels | 115.8 |
+| shard build from block buffers | 109.1 |
+| `TextEncoderLayerSplit` | **93.0** |
 
 Flash and cuDNN SDPA have no sm_75 kernels. The node's `sdpa` mode passes fp32 q/k/v, which misses the tensor cores;
 `sdpa16` casts to fp16 first and runs in the same query chunks as `gemm16`, so `overlap_comm` works with it.
