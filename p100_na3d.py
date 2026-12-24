@@ -133,14 +133,19 @@ def supported(q, k, v):
             and k.device == q.device == v.device)
 
 
-def na3d(q, k, v, kernel_size, is_causal=None, scale=None, _fallback=None):
-    """comfy_kitchen.na3d on (B, T, H, W, NH, 64) fp32 CUDA tensors through kernels/p100_na3d.cubin."""
+def na3d(q, k, v, kernel_size, is_causal=None, scale=None, _fallback=None, out=None):
+    """comfy_kitchen.na3d on (B, T, H, W, NH, 64) fp32 CUDA tensors through kernels/p100_na3d.cubin.
+    out: where to write the result.  The fp16 tensor-core kernel takes q / k / v / out as strided views sharing one
+    set of strides (e.g. slots of a fused [.., 3, NH, 64] qkv buffer), and out may be q itself: each CTA reads only
+    its own queries, before its key loop, and writes them after it (t10_vae.py uses that).  Elsewhere the result is
+    copied into out."""
     fn = _fn(q.device) if supported(q, k, v) else None
     if fn is None:
         if _fallback is None:
             import comfy_kitchen
             _fallback = comfy_kitchen.na3d
-        return _fallback(q, k, v, kernel_size, is_causal, scale)
+        r = _fallback(q, k, v, kernel_size, is_causal, scale)
+        return r if out is None else out.copy_(r)
     b, t, h, w, nh, hd = q.shape
     dims = (t, h, w)
     causal = (False, False, False) if is_causal is None else tuple(bool(c) for c in is_causal)
@@ -149,9 +154,17 @@ def na3d(q, k, v, kernel_size, is_causal=None, scale=None, _fallback=None):
         scale = hd ** -0.5
     fn16 = _fn16(q.device) if q.dtype == torch.float16 else None
     if q.dtype != torch.float32 and fn16 is None:
-        return na3d(q.float(), k.float(), v.float(), kernel_size, is_causal, scale, _fallback).to(q.dtype)
-    q, k, v = (x if x.is_contiguous() else x.contiguous() for x in (q, k, v))
-    out = torch.empty_like(q)
+        r = na3d(q.float(), k.float(), v.float(), kernel_size, is_causal, scale, _fallback).to(q.dtype)
+        return r if out is None else out.copy_(r)
+    strided = (out is not None and fn16 is not None and q.stride() == k.stride() == v.stride() == out.stride()
+               and out.shape == q.shape and out.dtype == q.dtype and q.stride(-1) == 1
+               and all(x.data_ptr() % 16 == 0 for x in (q, k, v, out)) and all(st % 8 == 0 for st in q.stride()[:-1]))
+    if not strided:
+        if out is not None:
+            out.copy_(na3d(q, k, v, kernel_size, is_causal, scale, _fallback))
+            return out
+        q, k, v = (x if x.is_contiguous() else x.contiguous() for x in (q, k, v))
+        out = torch.empty_like(q)
     if out.numel() == 0:
         return out
     qt, qh, qw = _block(dims, kernels, causal)

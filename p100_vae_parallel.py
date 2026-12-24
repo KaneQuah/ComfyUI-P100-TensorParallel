@@ -27,12 +27,20 @@ comfy_kitchen runs na3d through its eager path, which tiles the queries and runs
 key region.  Its tile budget (NA_SCORE_BUDGET, 2^25 elements) makes the full-resolution 11x11x11 calls compute
 9.8x the window's keys per query; 2^22 cuts that to 3.7x and a 384 px / 128-frame fp32 tile from 34.7 to 20.2 s on
 a P100 (same output to fp32 rounding, 142 dB; same peak memory).  Smaller budgets get slower (Python per tile).
+
+fused_blocks (opt-in, with p100_na3d): on Turing with an fp16 VAE, LTX-2.5's decoder blocks run through t10_vae.py:
+norms, AdaLN modulate, q/k RMSNorm + RoPE and SiLU x up as fused kernels, q/k/v in one buffer the tensor-core na3d
+reads and writes over.  A 384 px / 121-frame tile on a T10: 3.75 -> 2.6-2.9 s, same accuracy as the stock fp16 blocks
+(77.6 dB from the fp32 decode, stock 77.2).  Each tile is still computed the same way on every card, so the
+multi-GPU decode equals the one-card decode with the same option (tests/gpu_test_vae_tiled.py --fp16-fused).
 """
 import collections
 import contextlib
 import copy
+import importlib.util
 import itertools
 import logging
+import os
 import sys
 import threading
 import time
@@ -387,6 +395,20 @@ def _na_budget(log2):
         na.NA_SCORE_BUDGET = old
 
 
+def t10_fused(enable):
+    """t10_vae.fused() (loaded on first use), or a no-op."""
+    if not enable:
+        return contextlib.nullcontext()
+    mod = sys.modules.get("t10_vae")
+    if mod is None:
+        spec = importlib.util.spec_from_file_location("t10_vae", os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                                                              "t10_vae.py"))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        sys.modules["t10_vae"] = mod
+    return mod.fused()
+
+
 class VAEDecodeTiledMultiGPU:
     @classmethod
     def INPUT_TYPES(cls):
@@ -402,6 +424,9 @@ class VAEDecodeTiledMultiGPU:
                 "log2 of comfy_kitchen's eager na3d tile budget (0 = leave it; 22 = 1.7x faster LTX-2.5 decode on Pascal)"}),
             "p100_na3d": ("BOOLEAN", {"default": False, "tooltip":
                 "LTX-2.5: run the decoder's fp32 neighborhood attention through kernels/p100_na3d.cubin on sm < 80"}),
+            "fused_blocks": ("BOOLEAN", {"default": False, "tooltip":
+                "LTX-2.5, fp16 VAE on Turing, with p100_na3d: the decoder blocks' norms, RoPE and SiLU as fused "
+                "kernels (kernels/t10_vae.so), ~1.4x faster tiles, same accuracy as stock fp16"}),
         }}
 
     RETURN_TYPES = ("IMAGE",)
@@ -410,9 +435,10 @@ class VAEDecodeTiledMultiGPU:
     DESCRIPTION = "VAEDecodeTiled with the tiles decoded on several GPUs at once (same tiles, same blend)."
 
     def decode(self, vae, samples, tile_size, overlap, temporal_size, temporal_overlap, devices, na_tile_budget=0,
-               p100_na3d=False):
+               p100_na3d=False, fused_blocks=False):
         _na = sys.modules.get("p100_na3d")
-        with _na_budget(na_tile_budget), (_na.use_p100_na3d(p100_na3d) if _na is not None else contextlib.nullcontext()):
+        with _na_budget(na_tile_budget), (_na.use_p100_na3d(p100_na3d) if _na is not None else contextlib.nullcontext()), \
+                t10_fused(fused_blocks and p100_na3d):
             return self._decode(vae, samples, tile_size, overlap, temporal_size, temporal_overlap, devices)
 
     def _decode(self, vae, samples, tile_size, overlap, temporal_size, temporal_overlap, devices):

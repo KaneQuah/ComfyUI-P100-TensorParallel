@@ -403,7 +403,8 @@ with an illegal memory access on the TP node's first forward.
 | fused elementwise kernels | 115.8 |
 | shard build from block buffers | 109.1 |
 | `TextEncoderLayerSplit` | 93.0 |
-| prompt padding trimmed, text connectors cached and fp16, Gemma reloaded from page-locked RAM | **89.7** (hotter cards: 1102 MHz average against 1157) |
+| prompt padding trimmed, text connectors cached and fp16, Gemma reloaded from page-locked RAM | 89.7 (hotter cards: 1102 MHz average against 1157) |
+| fused VAE decoder blocks (`fused_blocks`) | **86.6** (1108 MHz) |
 
 **Smaller levers.** A timing hook on ComfyUI's load, unload and conditioning calls (card-synchronized) accounted
 for the time outside the sampler steps and the decode. Four changes:
@@ -441,6 +442,38 @@ The audio of two runs whose video frames are identical still differs (~32 dB): t
 convolutions run nondeterministic cuDNN algorithms (2e-5 between decodes of one latent, identical with
 `torch.backends.cudnn.deterministic`), and the AAC encoder turns that into coding-noise-sized differences. Compare
 clips by their video frames.
+
+**Video decode: fused decoder blocks** (`fused_blocks` on `VAEDecodeTiledMultiGPU`; `t10_vae.py`,
+`kernels/t10_vae.cu`). One tile (384 px, 121 frames) on one T10, fp16 with the tensor-core na3d, took 3.63 s. Its last
+stage, 8 blocks of 256 channels over 1.1M tokens, was 3.22 s of that: na3d 1.05 s, GEMMs ~0.6 s, and ~1.5 s of
+elementwise passes. Those passes are RMSNorm, AdaLN modulate, the copies that split qkv into q, k and v, q/k RMSNorm
++ RoPE, SiLU × up and the residual adds. comfy_kitchen's CUDA backend is off under torch cu12x, so its `rms_rope_` runs
+as a chain of eager torch ops. Stages 1-4 took 0.36 s.
+
+The fused blocks run RMSNorm + modulate as one kernel, write qkv to one buffer, and normalize and rotate q and k in
+place there. The tensor-core na3d reads q, k and v from that buffer and writes its output over q (each CTA reads only
+its own queries, before its key loop). SiLU × up is one more kernel.
+
+| one tile, one T10 | time | peak | from the fp32 decode |
+|---|---|---|---|
+| stock blocks, fp16 | 3.63 s (3.89 s in the test run) | 5.06 GiB | 77.2 dB |
+| fused blocks | 2.52 s (2.82 s) | 4.35 GiB | 77.6 dB |
+
+- Each kernel is closer to an fp64 reference than the stock fp16 ops it replaces, since it rounds once
+  (`tests/gpu_test_t10_vae.py`). A real block of each stage is as far from the fp32 block as the stock fp16 block
+  (2.9e-4; 3.7e-4 against 3.8e-4 for stage 5).
+- That needed the residual adds to round as the stock ones do: the branch first, then x + branch. Adding inside the
+  GEMM (`addmm_` into x, with the bias folded into the next pass) saved ~4% of the tile. But it rounds twice at the
+  residual's magnitude, and with cuBLAS's fp16 split-K reduction the blocks reached 1.2-1.6× the stock error (tile
+  76.7 dB).
+- Decode node in the clip 17.5 → 13.8 s (tiles 16.0 → 12.2 s). Clip 89.7 → 86.6 s cold, and 77.1 → 74.1 s for a
+  second clip in the same server, at the same clocks.
+- The two-card decode equals the one-card decode with the same option, bit for bit (`tests/gpu_test_vae_tiled.py
+  --fp16-fused`, a real 121-frame 704×1280 clip).
+- The mp4s against the previous run's (same seeds; the sampler is deterministic) are 48 and 46 dB apart. That is the
+  encoder's floor, not the decode: on this clip, frames 77 dB apart in float flip 2.9% of the 8-bit values, and they
+  come out 44.5 dB apart after SaveVideo's H.264 CRF 18 encode. As with the audio, compare decoded frames.
+- The tile now: stage 5 2.2 s, of which na3d 1.05 s and GEMMs ~0.75 s.
 
 **8 s clip (193 frames) on two T10s**, the graph above with 193 frames: the same prompts, seeds and settings as the
 two-P100 example (`ltx25_t2v_2gpu_api.json`), apart from the Turing options. It fits in memory as it is

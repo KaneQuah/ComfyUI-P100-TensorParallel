@@ -48,7 +48,7 @@ Across both setups:
 
 | | the P100 path as it is | with the Turing options |
 |---|---|---|
-| 5 s clip, 121 frames | 220 s | **90 s** (−59%); 77 s for a second clip in the same server |
+| 5 s clip, 121 frames | 220 s | **87 s** (−61%); 74 s for a second clip in the same server |
 
 - **int8 linears** (`int8=on`): the video-side linears run on int8 tensor cores (CUTLASS, per-channel weight and
   per-token activation scales). Both sampling stages, shard build included, 108 → 93 s.
@@ -65,6 +65,9 @@ Across both setups:
 - **Smaller levers**: prompts no longer padded to 1024 tokens, the text connectors' results cached between the two
   stages and their linears on fp16 tensor cores (`connector16`), Gemma reloaded from page-locked RAM straight to
   each card. Clip 93 → 90 s; a second clip in the same server 85 → 77 s.
+- **Fused VAE decoder blocks** (`fused_blocks`, `kernels/t10_vae.cu`): the decoder's norms, AdaLN modulate, q/k
+  RMSNorm + RoPE and SiLU as fused kernels, with q/k/v in one buffer the tensor-core na3d reads and writes over.
+  A tile 3.6 → 2.5 s, as accurate as the stock fp16 blocks. Decode 17.5 → 13.8 s, clip 90 → 87 s.
 - Same take: same subject, scene, light and motion, equally sharp. Against the fp16 clip with the same seeds, PSNR is
   ~18 dB because the sampler drifts (pose and expression differ). The VAE change alone is invisible: a decoded tile
   is 77 dB from the fp32 decode.
@@ -78,7 +81,7 @@ measurements, including a head-to-head with Raylight).
 |---|---|
 | `LTXAVTensorParallel` | Splits all 48 LTX-2.x audio-video blocks over N cards by attention heads and FFN columns. Shards are read straight from the Q8_0 GGUF. On Turing, `int8=on` and `attention="sdpa16"` use the int8 and fp16 tensor cores; `connector16` runs the text connectors' linears on fp16 tensor cores. The connectors' results are cached between sampling stages. |
 | `MiniMaxH3TensorParallel` | Splits all 50 MiniMax H3 blocks the same way. fp8 shards come from the safetensors file, and a plain LoRA is sliced along. |
-| `VAEDecodeTiledMultiGPU` | `VAEDecodeTiled`, with the same tiles decoded on several cards and blended by ComfyUI's own code. `p100_na3d=True` runs LTX-2.5's fp32 neighborhood attention through a fused Pascal kernel, so a 193-frame clip decodes in 75 s instead of 190 s on 2 cards. With an fp16 VAE on Turing it runs a tensor-core version: a 121-frame clip decodes in 18 s on two T10s. |
+| `VAEDecodeTiledMultiGPU` | `VAEDecodeTiled`, with the same tiles decoded on several cards and blended by ComfyUI's own code. `p100_na3d=True` runs LTX-2.5's fp32 neighborhood attention through a fused Pascal kernel, so a 193-frame clip decodes in 75 s instead of 190 s on 2 cards. With an fp16 VAE on Turing it runs a tensor-core version: a 121-frame clip decodes in 18 s on two T10s, 14 s with `fused_blocks=True` (the decoder blocks' norms, RoPE and SiLU as fused kernels). |
 | `VAEDecodeMultiGPU` | `VAEDecode`, with MiniMax H3's temporal chunks decoded on several cards. |
 | `MiniMaxH3P100Precision` | H3 on one Pascal card: fp32 residual stream, cuBLAS 16F attention and qkv/fc1, chunked MLP. |
 | `P100GemmAttention` | Any model's unmasked attention as cuBLAS COMPUTE_16F GEMMs (used for LTX). |
@@ -163,7 +166,8 @@ pip install -r ComfyUI-P100-TensorParallel/requirements.txt
 The row-softmax kernel is optional. It needs `nvcc` with sm_60 support (CUDA 12.x). Without it, H3 attention uses
 `torch.softmax`: same output, about 8% slower per H3 clip. The same script builds the neighborhood-attention kernels
 behind `p100_na3d=True`, for sm_60 and sm_75, plus the fp16 tensor-core one for Turing. Without them, that option
-falls back to comfy_kitchen's own `na3d`.
+falls back to comfy_kitchen's own `na3d`. It also builds `kernels/t10_vae.so` for `fused_blocks` (Turing); without
+it the decoder blocks run as stock.
 
 ```bash
 ComfyUI-P100-TensorParallel/kernels/build.sh
@@ -265,13 +269,15 @@ COMFYUI_DIR=/path/to/ComfyUI CUDA_VISIBLE_DEVICES= python tests/test_vae_h3_para
 GPU tests need the real weights, plus a video for the decode tests. Each script's docstring has its usage line:
 - `tests/gpu_test_h3_tp.py`: TP blocks against H3's own `DiTBlock`, and the speed per block.
 - `tests/gpu_test_vae_tiled.py` and `tests/gpu_test_vae_h3.py`: the multi-GPU decode must be bit-identical to the
-  one-card decode.
+  one-card decode (`--fp16-fused`: with an fp16 VAE and the fused decoder blocks on both sides).
 - `tests/gpu_test_softmax_rows.py`: the kernel must be bit-identical to `torch.softmax`.
 - `tests/gpu_test_na3d.py`: the fused neighborhood-attention kernel against comfy_kitchen's eager `na3d`, and its speed.
 - `tests/gpu_test_t10_na3d.py`: the fp16 tensor-core version (Turing) on the same cases, and its speed against the fp32
   kernel.
 - `tests/gpu_test_t10_int8.py`: the int8 GEMM and activation quantizer against exact references (Turing).
 - `tests/gpu_test_t10_fused.py`: the fused elementwise kernels against their ATen chains, and their speed (Turing).
+- `tests/gpu_test_t10_vae.py`: the fused decoder kernels against fp64, real decoder blocks against the fp32 block next
+  to the stock fp16 block, and one decode tile's accuracy and time (Turing).
 - `tests/gpu_test_te_split.py`: `TextEncoderLayerSplit` on two cards: each layer runs where its weights are, same
   result as one card, fp16 linears against fp64, the move back to RAM swaps pointers instead of copying, and a
   reload goes from page-locked RAM straight to the card DisTorch2 assigned.
