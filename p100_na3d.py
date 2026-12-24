@@ -31,6 +31,7 @@ _CUBIN16 = os.environ.get("T10_NA3D_CUBIN") or os.path.join(os.path.dirname(os.p
 _ST = {"cu": None, "fns": {}, "off": False, "fns16": {}, "off16": False}
 _LOCK = threading.Lock()
 _MQ = 64        # queries per CTA (MQ in the .cu)
+_MQ16, _NT16 = 64, 128   # the fp16 kernel's queries and threads per CTA (MQ, NT in t10_na3d.cu)
 
 
 class _Params(ctypes.Structure):
@@ -38,7 +39,7 @@ class _Params(ctypes.Structure):
                 + [(n, ctypes.c_longlong) for n in ("sb", "st", "sh", "sw", "sn")]
                 + [(n, ctypes.c_int) for n in ("B", "T", "H", "W", "NH", "KT", "KH", "KW", "CT", "CH", "CW",
                                                "QT", "QH", "QW", "nbt", "nbh", "nbw")]
-                + [("scale_log2", ctypes.c_float)])
+                + [("scale_log2", ctypes.c_float), ("gt", ctypes.c_int), ("gh", ctypes.c_int)])
 
 
 def _fn(dev):
@@ -105,8 +106,8 @@ def _window(i, length, k, causal):
 
 
 @functools.lru_cache(maxsize=256)
-def _block(dims, kernels, causal):
-    """Query block (QT, QH, QW), <= 64 queries, minimizing the keys all CTAs stream: per axis the sum over blocks of
+def _block(dims, kernels, causal, mq=_MQ):
+    """Query block (QT, QH, QW), <= mq queries, minimizing the keys all CTAs stream: per axis the sum over blocks of
     the region length, multiplied over the axes (every CTA streams its region for 64 rows)."""
     def axis_cost(length, k, c, q):
         tot = 0
@@ -114,8 +115,8 @@ def _block(dims, kernels, causal):
             tot += _window(min(a + q, length) - 1, length, k, c)[1] - _window(a, length, k, c)[0]
         return tot
     best = None
-    for qt, qh, qw in itertools.product(*[[q for q in (1, 2, 4, 8, 16, 32, 64) if q <= max(1, d)] for d in dims]):
-        if qt * qh * qw > _MQ:
+    for qt, qh, qw in itertools.product(*[[q for q in (1, 2, 4, 8, 16, 32, 64, 128) if q <= max(1, d)] for d in dims]):
+        if qt * qh * qw > mq:
             continue
         cost = 1
         for d, k, c, q in zip(dims, kernels, causal, (qt, qh, qw)):
@@ -167,15 +168,18 @@ def na3d(q, k, v, kernel_size, is_causal=None, scale=None, _fallback=None, out=N
         out = torch.empty_like(q)
     if out.numel() == 0:
         return out
-    qt, qh, qw = _block(dims, kernels, causal)
+    qt, qh, qw = _block(dims, kernels, causal, _MQ16 if fn16 else _MQ)
     nb = [-(-d // qd) for d, qd in zip(dims, (qt, qh, qw))]
     st = q.stride()
+    # grouped launch order (fp16 kernel) where neighbouring blocks share most of their keys: windows much larger
+    # than the query block (the decoder's 11^3 windows: 1.07-1.08x; its 3x5x5 ones lose ~2% with it)
+    grouped = fn16 is not None and kernels[0] * kernels[1] * kernels[2] >= 8 * qt * qh * qw
     prm = _Params(q.data_ptr(), k.data_ptr(), v.data_ptr(), out.data_ptr(), st[0], st[1], st[2], st[3], st[4],
                   b, t, h, w, nh, *kernels, *[int(c) for c in causal], qt, qh, qw, *nb,
-                  float(scale) * 1.4426950408889634)
+                  float(scale) * 1.4426950408889634, 2 if grouped else 0, 8 if grouped else 0)
     args = (ctypes.c_void_p * 1)(ctypes.cast(ctypes.byref(prm), ctypes.c_void_p))
     grid = nb[0] * nb[1] * nb[2] * nh * b
-    r = _ST["cu"].cuLaunchKernel(fn16 or fn, grid, 1, 1, 128 if fn16 else 256, 1, 1, 0,
+    r = _ST["cu"].cuLaunchKernel(fn16 or fn, grid, 1, 1, _NT16 if fn16 else 256, 1, 1, 0,
                                  torch.cuda.current_stream(q.device).cuda_stream, args, None)
     if r:
         raise RuntimeError(f"na3d_f32 launch returned CUresult {r}")

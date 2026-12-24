@@ -516,6 +516,39 @@ for each GEMM.
 - The two-card decode equals the one-card decode, bit for bit (`tests/gpu_test_vae_tiled.py --fp16-fused --int8`).
 - The tile is now ~2.55 s: na3d 1.05 s, the int8 GEMMs and fp16 projections ~0.5 s, the rest elementwise.
 
+**The tensor-core na3d kernel, tuned.** No profiler counters here (they need admin rights), so the cost of each part
+came from ablation: builds that drop one part, timed interleaved with the original in one process on the hot call
+(stage 5, (1, 121, 96, 96, 4, 64), window 11³; the clock drifts with heat, so A/B pairs, never runs minutes apart).
+Each chunk keeps its real coordinates in these builds, so the per-warp chunk skipping stays as it is. A first try
+that froze the coordinates also skipped three warps' work and read 2.3×.
+
+| build (results wrong, timing only) | stage 5 | clock |
+|---|---|---|
+| original | 1.00 | 930 MHz |
+| no K / V loads after the first chunk | 1.37× | 1140 MHz |
+| the same load instructions, served from L1 | 1.23× | 1215 MHz |
+| K loads only | 1.20× | 1065 MHz |
+| half the S = QKᵀ products | 1.10× | |
+| half the PV products | 1.09× | |
+| no exponentials | 1.06× | |
+| 3 CTAs per SM (168 registers) | 0.99× | |
+
+- The K / V traffic is ~27% of the time, and under the 100 W cap it also costs clock: the builds without it run
+  200-300 MHz faster. A CTA streams 2744 keys for its 64 queries, 50 GB from L2 per call.
+- The blocks launched w-fastest: neighbours in t share 10/14 of their key frames but launch ~7 waves apart, after
+  L2 (4 MiB) has dropped them. A grouped launch order (t in pairs, h in eights, as Triton groups GEMM tiles) keeps
+  neighbours in all three axes resident together: 1.065, 1.067 and 1.083× in three interleaved runs (1.10× in the
+  test run, on hot cards), bit-identical. Groups of 4×4, 1×8, 2×12, 2×16 and 4×8 were 1.03-1.07×; heads innermost
+  0.78×. The 112 resident CTAs' key regions take ~6.5 MB whatever the order, so this is about the limit for it. On
+  the decoder's 3×5×5 windows (stage 4) the order costs ~2%, so the launcher turns it on only for windows ≥ 8× the
+  query block.
+- Tried and dropped: 128-query CTAs (8 warps; keys streamed per query 42.9 → 27.6) ran 0.94× even with ~150 MHz more
+  clock: at 232 registers only one CTA fits an SM, and each `__syncthreads` then stalls it. `ex2.approx.f16x2` for
+  P: no change on stage 5, 1.04× on stage 4. More CTAs per SM: no change.
+- Left: each warp's 16 queries (1×4×4) see a 11×14×14 union of windows, so 62% of its products are useful (2×2×4
+  warps: 66%). Double-buffered shared memory with one barrier per chunk needs the 144-byte padded rows swapped for a
+  swizzle to fit two CTAs per SM.
+
 **8 s clip (193 frames) on two T10s**, the graph above with 193 frames: the same prompts, seeds and settings as the
 two-P100 example (`ltx25_t2v_2gpu_api.json`), apart from the Turing options. It fits in memory as it is
 (`ff_chunk_tokens=8192`). Against the two-P100 clip measured on 2026-12-13 ("Everything together" above):

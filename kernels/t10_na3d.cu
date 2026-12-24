@@ -11,6 +11,9 @@
 //   - P stays in registers: an m16n8 fp32 accumulator tile is exactly the A fragment of the next m16n8k8, so
 //     O += P V needs only V's fragments (ldmatrix.trans from V [key][dim]); O accumulates in fp32, O / l at the end;
 //   - a warp skips a chunk with no visible key for its 16 rows.
+// Launch order (gt > 0): query blocks in groups of gt along t and gh along h, so the CTAs resident at once form a
+// compact block of the volume and share more of their keys in L2 (4 MiB on a T10, below what they all stream; the
+// K / V loads are ~27% of the time and cost clock under a power cap).  1.07-1.08x for the decoder's 11^3 windows.
 // Window per axis (the eager _window_bounds): non-causal with kernel k (already clamped to the axis length L):
 // start = min(max(i - k/2, 0), L - k), len = k; causal: start = max(0, i - k + 1), len = i + 1 - start.
 // q, k, v, out: (B, T, H, W, NH, 64) fp16, head dim contiguous and 16-byte aligned, other strides in elements.
@@ -36,6 +39,7 @@ struct Params {
     int QT, QH, QW;                         // query block, QT*QH*QW <= 64
     int nbt, nbh, nbw;                      // query blocks per axis
     float scale_log2;                       // scale * log2(e)
+    int gt, gh;                             // grouped launch order (0: w-blocks fastest, then h, t)
 };
 
 __device__ __forceinline__ void win(int i, int L, int k, int causal, int& s, int& n) {
@@ -71,10 +75,23 @@ extern "C" __global__ void __launch_bounds__(NT, MINB) na3d_f16_tc(const Params 
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const int g = lane >> 2, t4 = lane & 3;              // mma fragment row group / column pair
 
-    int bid = blockIdx.x;                                // block -> (b, head, bt, bh, bw); w-blocks fastest
-    const int bw = bid % p.nbw; bid /= p.nbw;
-    const int bh = bid % p.nbh; bid /= p.nbh;
-    const int bt = bid % p.nbt; bid /= p.nbt;
+    int bid = blockIdx.x;                                // block -> (b, head, bt, bh, bw)
+    int bt, bh, bw;
+    if (p.gt > 0) {                                      // grouped: t in groups of gt, in them (h, w) with h in gh
+        const int nqb = p.nbt * p.nbh * p.nbw, pid = bid % nqb;
+        bid /= nqb;
+        int per = p.gt * p.nbh * p.nbw, gid = pid / per, first = gid * p.gt, gs = min(p.nbt - first, p.gt);
+        int r = pid - gid * per;
+        bt = first + r % gs;
+        const int hw = r / gs;
+        per = p.gh * p.nbw; gid = hw / per; first = gid * p.gh; gs = min(p.nbh - first, p.gh);
+        r = hw - gid * per;
+        bh = first + r % gs; bw = r / gs;
+    } else {                                             // w-blocks fastest
+        bw = bid % p.nbw; bid /= p.nbw;
+        bh = bid % p.nbh; bid /= p.nbh;
+        bt = bid % p.nbt; bid /= p.nbt;
+    }
     const int hd = bid % p.NH;
     const int b = bid / p.NH;
     const int t0 = bt * p.QT, h0 = bh * p.QH, w0 = bw * p.QW;
