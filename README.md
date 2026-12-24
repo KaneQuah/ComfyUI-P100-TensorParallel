@@ -43,6 +43,22 @@ Across both setups:
 - **Bit-identical decode.** The multi-GPU VAE decode matches the one-card decode exactly.
 - **Deterministic.** Rerunning the LTX graph gave a byte-identical mp4.
 
+**Two Tesla T10s** (Turing, sm_75, 14.6 GiB and 100 W each, behind one PCIe 4.0 switch), LTX-2.5 text-to-video,
+5 s clip (121 frames) at 704×1280 with audio:
+
+| | the P100 path as it is | with the Turing options |
+|---|---|---|
+| 5 s clip, 121 frames | 220 s | **153 s** (−30%) |
+
+- **int8 linears** (`int8=on`): the video-side linears run on int8 tensor cores (CUTLASS, per-channel weight and
+  per-token activation scales). Both sampling stages, shard build included, 108 → 93 s.
+- **fp16 VAE with a tensor-core neighborhood-attention kernel** (`kernels/t10_na3d.cu`): decode 60 → 18 s.
+- **`attention="sdpa16"`**: torch's memory-efficient SDPA on fp16 instead of 16F GEMMs, 9% faster per block and ~20×
+  more accurate. Sampling 93 → 84 s.
+- Same take: same subject, scene, light and motion, equally sharp. Against the fp16 clip with the same seeds, PSNR is
+  ~18 dB because the sampler drifts (pose and expression differ). The VAE change alone is invisible: a decoded tile
+  is 77 dB from the fp32 decode.
+
 Details: [docs/method.md](docs/method.md) (how the split works) and [docs/results.md](docs/results.md) (all
 measurements, including a head-to-head with Raylight).
 
@@ -50,13 +66,13 @@ measurements, including a head-to-head with Raylight).
 
 | Node | What it does |
 |---|---|
-| `LTXAVTensorParallel` | Splits all 48 LTX-2.x audio-video blocks over N cards by attention heads and FFN columns. Shards are read straight from the Q8_0 GGUF. |
+| `LTXAVTensorParallel` | Splits all 48 LTX-2.x audio-video blocks over N cards by attention heads and FFN columns. Shards are read straight from the Q8_0 GGUF. On Turing, `int8=on` and `attention="sdpa16"` use the int8 and fp16 tensor cores. |
 | `MiniMaxH3TensorParallel` | Splits all 50 MiniMax H3 blocks the same way. fp8 shards come from the safetensors file, and a plain LoRA is sliced along. |
-| `VAEDecodeTiledMultiGPU` | `VAEDecodeTiled`, with the same tiles decoded on several cards and blended by ComfyUI's own code. `p100_na3d=True` runs LTX-2.5's fp32 neighborhood attention through a fused Pascal kernel, so a 193-frame clip decodes in 75 s instead of 190 s on 2 cards. |
+| `VAEDecodeTiledMultiGPU` | `VAEDecodeTiled`, with the same tiles decoded on several cards and blended by ComfyUI's own code. `p100_na3d=True` runs LTX-2.5's fp32 neighborhood attention through a fused Pascal kernel, so a 193-frame clip decodes in 75 s instead of 190 s on 2 cards. With an fp16 VAE on Turing it runs a tensor-core version: a 121-frame clip decodes in 18 s on two T10s. |
 | `VAEDecodeMultiGPU` | `VAEDecode`, with MiniMax H3's temporal chunks decoded on several cards. |
 | `MiniMaxH3P100Precision` | H3 on one Pascal card: fp32 residual stream, cuBLAS 16F attention and qkv/fc1, chunked MLP. |
 | `P100GemmAttention` | Any model's unmasked attention as cuBLAS COMPUTE_16F GEMMs (used for LTX). |
-| `VAELoaderP100` | Loads a VAE with an explicit device and dtype. bf16 is the slowest choice on Pascal. |
+| `VAELoaderP100` | Loads a VAE with an explicit device and dtype. bf16 is the slowest choice on Pascal; on Turing fp16 is the fast one. |
 
 All nodes are opt-in: nothing changes unless a graph uses them.
 
@@ -114,7 +130,7 @@ What this repo adds:
   works: NCCL then stages through host memory (~2 GB/s all-reduce on the two-card machine), and forcing P2P with
   `NCCL_P2P_LEVEL` made it slower, not faster. Run `bench/bench_comm.py` first: some PCIe-switch / IOMMU setups
   corrupt P2P copies silently, and the result is black clips.
-  - Four and two cards were measured.
+  - Four and two P100s were measured, and two Tesla T10s (Turing).
   - Other counts must divide the head and FFN sizes (LTX 32 heads; H3 56 heads, FFN 14336). The nodes check this.
 - **Models** (not included; each has its own licence; read it before use):
   - **LTX-2.5:** the distilled Q8_0 GGUF. The shard reader supports Q8_0, F16 and F32 tensors.
@@ -134,11 +150,19 @@ pip install -r ComfyUI-P100-TensorParallel/requirements.txt
 ```
 
 The row-softmax kernel is optional. It needs `nvcc` with sm_60 support (CUDA 12.x). Without it, H3 attention uses
-`torch.softmax`: same output, about 8% slower per H3 clip. The same script builds the neighborhood-attention kernel
-behind `p100_na3d=True`. Without it, that option falls back to comfy_kitchen's own `na3d`.
+`torch.softmax`: same output, about 8% slower per H3 clip. The same script builds the neighborhood-attention kernels
+behind `p100_na3d=True`, for sm_60 and sm_75, plus the fp16 tensor-core one for Turing. Without them, that option
+falls back to comfy_kitchen's own `na3d`.
 
 ```bash
 ComfyUI-P100-TensorParallel/kernels/build.sh
+```
+
+On Turing, `int8=on` needs the int8 GEMM library, built against CUTLASS headers (a CUTLASS checkout, or the copy
+FlashInfer ships). Without it the node logs a warning and runs its 16F linears.
+
+```bash
+CUTLASS_DIR=/path/to/cutlass ComfyUI-P100-TensorParallel/kernels/t10_int8/build.sh
 ```
 
 You also need ComfyUI-GGUF (the LTX GGUF loader). ComfyUI-MultiGPU is needed to run the example graphs as they are.
@@ -167,6 +191,12 @@ canvas.
     `LTXVEmptyLatentAudio`. That peaks at 16.2 GiB on `cuda:0`, so 10 s is the longest clip at this size on two
     16 GB cards.
 
+- [examples/ltx25_t2v_2xt10_api.json](examples/ltx25_t2v_2xt10_api.json): the same graph for two Tesla T10s, 5 s.
+  This is the graph behind the T10 numbers above.
+  - Gemma gets 11 GB on each card (14.6 GiB cards).
+  - `int8=on`, `attention="sdpa16"`, fp16 VAE on `cuda:1`.
+  - Longer clips were not tried on T10s.
+
 Replace the image, prompt and model file names with yours. Notes:
 
 - **Shard lifetime:** shards are built at the first block of a sampling run, after other models on those cards
@@ -182,6 +212,13 @@ Replace the image, prompt and model file names with yours. Notes:
 - **`overlap_comm`** on the LTX node (default off) all-reduces the attention out projections and the FFN down
   projection in row chunks on a second CUDA stream while the next chunk computes. Outputs are bit-identical. On two
   cards behind the chipset it makes a stage-2 block 8% faster; stage 1 is too short to gain.
+- **`int8`** on the LTX node (default off; Turing only) keeps the video-side linears as int8 weights with one scale
+  per output channel and runs them on int8 tensor cores, with each token's activations quantized on the fly. Audio
+  linears stay as they are. **`int8_skip`** names linears to leave at 16F: the default `attn2.to_q` (text-attention
+  queries) has outlier channels, and int8 gives it 0.16 relative error against 0.002 at 16F.
+- **`attention`** on the LTX node: `gemm16` (default; cuBLAS 16F GEMMs and the row-softmax kernel, the P100 choice),
+  `sdpa16` (torch's memory-efficient SDPA on fp16; on Turing faster and more accurate), or `sdpa` (ComfyUI's own
+  attention in fp32).
 - **`linear16="auto"`** on the LTX node means 16F linears. If ComfyUI was started through
   `tools/launch_comfyui.py`, it instead follows that launcher's mode file, so the rest of the DiT and the split
   blocks always agree. The launcher installs `tools/ltx_fp16_hook.py`, the one-card 16F path for LTX's other
@@ -212,6 +249,9 @@ GPU tests need the real weights, plus a video for the decode tests. Each script'
   one-card decode.
 - `tests/gpu_test_softmax_rows.py`: the kernel must be bit-identical to `torch.softmax`.
 - `tests/gpu_test_na3d.py`: the fused neighborhood-attention kernel against comfy_kitchen's eager `na3d`, and its speed.
+- `tests/gpu_test_t10_na3d.py`: the fp16 tensor-core version (Turing) on the same cases, and its speed against the fp32
+  kernel.
+- `tests/gpu_test_t10_int8.py`: the int8 GEMM and activation quantizer against exact references (Turing).
 
 Benchmarks: `bench/bench_comm.py` (P2P correctness and bandwidth, NCCL all-reduce) and `bench/bench_attn.py`
 (16F GEMM attention and linears against SDPA on one card).
@@ -227,8 +267,11 @@ Benchmarks: `bench/bench_comm.py` (P2P correctness and bandwidth, NCCL all-reduc
   on two cards). The host link was the bottleneck here (3.3 GB/s).
 - **Two cards, memory:** a 10 s clip at 704×1280 nearly fills `cuda:0` (16.2 GiB peak); longer clips or options
   that add per-card memory run out.
-- **Hardware:** only measured on P100s. On Volta and newer, torch already has fast fp16 and flash kernels, so the
-  precision parts matter less. The split itself should still apply, but it is untested there.
+- **Hardware:** measured on P100s (Pascal) and T10s (Turing). On Ampere and newer, torch and comfy_kitchen already
+  have fast fp16/bf16, flash and fused neighborhood-attention kernels, so the precision parts matter less. The split
+  itself should still apply, but it is untested there.
+- **int8:** Turing only (the kernels are built for sm_75). It changes the sampling path, so a clip is the same take
+  but not the same frames as at 16F.
 
 ## Licence and credits
 
@@ -241,3 +284,7 @@ GPL-3.0 ([LICENSE](LICENSE)), because the nodes build on ComfyUI (GPL-3.0). No m
 - [PyTorch](https://github.com/pytorch/pytorch) (BSD-3-Clause): `kernels/p100_softmax_rows.cu` reproduces the
   arithmetic order of `cunn_SoftMaxForward`, so its output matches `torch.softmax` exactly.
 - Megatron-LM: the column/row-split pattern.
+- [SGLang](https://github.com/sgl-project/sglang) sgl-kernel and TensorRT-LLM (Apache-2.0): the int8 GEMM in
+  `kernels/t10_int8` (the sm_75 tile dispatch and the per-row/per-column scale epilogue, files under
+  `cutlass_extensions/` unchanged). Built against [CUTLASS](https://github.com/NVIDIA/cutlass) (BSD-3-Clause), not
+  included.

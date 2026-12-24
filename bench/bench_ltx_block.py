@@ -5,13 +5,14 @@
 
 Stage-2 shapes for 704x1280: 880 video tokens per latent frame, (frames-1)/8+1 latent frames (193 -> 22000 tokens,
 241 -> 27280), audio round(frames/24*25) tokens, text context 1024 tokens (the connector pads to 1024).  Runs
-LTXTensorParallel.block exactly as the sampler does (16F linears, gemm16 attention, fp16 all-reduces), then:
+LTXTensorParallel.block exactly as the sampler does (16F linears, or int8 with --int8; gemm16 attention, or sdpa16
+with --attention sdpa16; fp16 all-reduces), then:
 
   wall     mean wall time per block, nothing added (cards free-running, one sync at the end)
   profile  CUDA event pairs on each card's stream around every _lin (dequant / casts / GEMM), every all-reduce,
-           every sub-layer and the parts of _attn_chunks (QK^T GEMM, softmax, PV GEMMs, partial sums).  A range's
-           time includes any wait inside it (an all-reduce waits for the slower card); torch.profiler is no use
-           here, it misses the cuBLAS (ctypes) and NCCL kernels
+           every sub-layer and the parts of _attn_chunks (QK^T GEMM, softmax, PV GEMMs, partial sums; sdpa16: one
+           range per query chunk).  A range's time includes any wait inside it (an all-reduce waits for the slower
+           card); torch.profiler is no use here, it misses the cuBLAS (ctypes) and NCCL kernels
   comm     the same all-reduces alone (sizes recorded during the block), for the link time without waiting
 
 The labelled _lin and _attn_chunks are copies of the real ones with ranges added; the math is unchanged.
@@ -32,6 +33,9 @@ ap.add_argument("--ffc", type=int, default=8192)
 ap.add_argument("--iters", type=int, default=3)
 ap.add_argument("--stage1", action="store_true", help="stage-1 shapes (352x640: 220 video tokens per latent frame)")
 ap.add_argument("--no-profile", action="store_true")
+ap.add_argument("--int8", action="store_true", help="int8=on (Turing: int8 tensor cores for the video-side linears)")
+ap.add_argument("--int8-skip", default=None, help="int8_skip (default: the node's, attn2.to_q)")
+ap.add_argument("--attention", default="gemm16", choices=["gemm16", "sdpa16"], help="the node's attention mode")
 ap.add_argument("--overlap", action="store_true", help="overlap_comm=True (wall time and --dump only, no profile)")
 ap.add_argument("--sm-min", type=int, default=0, help="override p100_h3_precision._SM_MIN (24512 = the old gate)")
 ap.add_argument("--dump", default="", help="save one block's (video, audio) output from fresh inputs to this file")
@@ -93,10 +97,12 @@ MODULE = type("M", (), {n: _Mod() for n in tpm.ATTNS})()
 
 def main():
     print(f"frames {A.frames}: {S} video tokens, {SA} audio, {TT} text; devices {DEVS}; ff_chunk_tokens {A.ffc}; "
-          f"overlap_comm {A.overlap}",
+          f"overlap_comm {A.overlap}; attention {A.attention}",
           flush=True)
     tp = tpm.LTXTensorParallel(tpm.GGUFSource(A.gguf), DEVS, SPEC, blocks=[0], ff_chunk_tokens=A.ffc,
-                               release="after_sampling", overlap_comm=A.overlap)
+                               release="after_sampling", overlap_comm=A.overlap, int8="on" if A.int8 else "off",
+                               attention=A.attention,
+                               **({"int8_skip": A.int8_skip} if A.int8_skip is not None else {}))
     tp.build()
     if A.sm_min:
         tp.P._SM_MIN = A.sm_min
@@ -151,6 +157,9 @@ def main():
     def lin(x, sh, bias=None, partial=False):
         k = x.shape[-1]
         m = x.numel() // k
+        if tp.lin8 and isinstance(sh, tpm._I8) and m >= tpm.MIN_M and x.is_cuda:
+            with rng(ctx[0] + ".lin.int8", [x.device]):
+                return lin0(x, sh, bias, partial)
         if not (tp.lin16 and m >= tpm.MIN_M and x.is_cuda):
             with rng(ctx[0] + ".lin32", [x.device]):
                 return lin0(x, sh, bias, partial)
@@ -224,9 +233,21 @@ def main():
                         out[q0:q0 + m, hd] = torch.sum(part[:, :m], dim=0, dtype=torch.float32)
             yield
 
+    sdpa0 = tpm._sdpa_chunks
+
+    def labelled_sdpa_chunks(q, k, v, out, mq, scale):
+        g, c = sdpa0(q, k, v, out, mq, scale), ctx[0]
+        while True:
+            with rng(c + ".att.sdpa", [q.device]):
+                r = next(g, StopIteration)
+            if r is StopIteration:
+                return
+            yield
+
     tp._lin, tp.comm.all_reduce, tp._attention, tp._ff = lin, all_reduce, attention, ff
     att0 = tp.T._attn_chunks
     tp.T._attn_chunks = labelled_attn_chunks
+    tpm._sdpa_chunks = labelled_sdpa_chunks
     sync()
     t0 = time.time()
     with rng("block", devs):
@@ -235,6 +256,7 @@ def main():
     sync()
     wall_l = (time.time() - t0) / A.iters
     tp.T._attn_chunks = att0
+    tpm._sdpa_chunks = sdpa0
     tp._lin, tp.comm.all_reduce, tp._attention, tp._ff = lin0, ar0, attn0, ff0
     n_ar = len(sizes) // A.iters
     sizes = sizes[:n_ar]

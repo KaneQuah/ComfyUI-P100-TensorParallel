@@ -244,6 +244,81 @@ These are text-to-video runs of the same two-stage graph with `devices=cuda:0,cu
   PCIe themselves, so they hold SMs longer and get in the way of the overlapped GEMMs (inferred, not profiled).
   Left at the default.
 
+### Two Tesla T10s (Turing, 2026-12-24)
+
+- **Cards:** 2× Tesla T10 (sm_75, 14.6 GiB, capped at 100 W) behind one PCIe 4.0 switch, uplink 16 GT/s x16.
+- **Clip:** text-to-video, 704×1280, 121 frames with audio, seeds 11/12, two stages (8 + 3 steps). The graph is
+  [../examples/ltx25_t2v_2xt10_api.json](../examples/ltx25_t2v_2xt10_api.json) with another prompt.
+- **Matmul under the 100 W cap:** cuBLAS fp16 ~30 TFLOPS, `torch._int_mm` int8 68-70 TOPS. Sustained, fp16 runs at
+  585 MHz and 100 W, int8 at 735 MHz and 75 W.
+
+Clip phases (s). The first column is the P100 path unchanged (16F linears, `gemm16`, fp32 VAE with the fp32 na3d
+kernel built for sm_75):
+
+| | P100 path | + `int8=on` | + fp16 VAE, na3d cast to fp32 | + tensor-core na3d | + `sdpa16` |
+|---|---|---|---|---|---|
+| stage 1 (8 steps, incl. ~12 s shard build) | 47 | 41 | 40 | 41 | 37 |
+| stage 2 (3 steps) | 61 | 52 | 50 | 53 | 47 |
+| VAE decode (8 tiles, 4 per card) | ~60 | ~60 | 38.7 | 18.2 | 18.0 |
+| whole clip | 220 | 205 | 179 | 163 | **153** |
+
+The rest (~22 s Gemma text encode, ~8 s upscale, ~22 s model loads, audio decode and mp4) was not changed. Stage
+times move ±1-3 s between runs of the same settings (the cards' clocks follow temperature under the power cap).
+
+**One block, per card** (`bench/bench_ltx_block.py 121 --int8 [--attention sdpa16] [--stage1]`, ms):
+
+| | stage 2, 16F | int8 | int8 + `sdpa16` | stage 1, 16F | int8 | int8 + `sdpa16` |
+|---|---|---|---|---|---|---|
+| linears | 119 | 55 | 56 | 37.5 | 14.4 | 14.5 |
+| video self-attention | 123 | 124 | 94 | 10.8 | 9.7 | 5.3 |
+| other attention | 16.5 | 16.3 | 8.6 | 6.3 | 6.1 | 2.3 |
+| all-reduces | 45 | 43 | 43 | 12.3 | 12 | 12 |
+| norms, adaLN, gates, rope, Python | 124 | 123 | 122 | 32.7 | 32.6 | 31.7 |
+| block | 428 | 377 | 338 | 99.7 | 81.5 | 72.0 |
+| block with `overlap_comm` | | 366 | 333 | | 81 | 74 |
+
+**int8 accuracy.** Real activations captured during a clip (blocks 0/16/32/47, both stages), each linear against an
+fp64 product with the exact Q8_0 weights, relative Frobenius error:
+
+- 16F path: 0.001-0.003.
+- int8: 0.009-0.04 for most layers; `ff.down` 0.039. The weight requantization alone is 0.002-0.016; the per-token
+  activation quantization is most of it.
+- `attn2.to_q` (text-attention queries): 0.164, with max/rms 52 in its input. Kept at 16F (`int8_skip`).
+- SmoothQuant (alpha 0.5, scales from the same activations, so optimistic) would bring every layer to ≤ 0.022. Not
+  implemented.
+- The clip: same take; PSNR 18.0 dB against the 16F clip with the same seeds, the sampler's divergence (pose and
+  expression differ, sharpness does not). `sdpa16` on top: 17.5-17.6 dB against both. For scale, a capture rerun of the
+  16F path was 138 dB from the original (deterministic).
+
+**The int8 GEMM** (`kernels/t10_int8`, sgl-kernel's sm75 CUTLASS kernel without torch): activation quantization plus
+GEMM is 1.5-1.9× faster than the 16F GEMM at the large LTX shapes. At 14080×4096×8192 the GEMM takes 15.3 ms with the
+256×128 tile (the default from M ≥ 2048), against 13.9 ms for `torch._int_mm`, which has no scale epilogue. The
+kernel's fp32 output store was wrong for two tile shapes, so it always stores fp16 and the cast and bias run in torch.
+
+**VAE decode, one tile on one card** (latent 16×12×12, so 384 px and 121 frames; random latent):
+
+| | tile | peak | na3d | decoded vs fp32 |
+|---|---|---|---|---|
+| fp32, fp32 na3d kernel | 13.68 s | 10.05 GiB | 6.76 s (48%) | |
+| fp16, na3d cast to the fp32 kernel | 9.83 s | 8.78 GiB | 6.77 s (68%) | 77.2 dB |
+| fp16, comfy_kitchen eager na3d | 16.43 s | | 12.8 s | 77.2 dB |
+| fp16, tensor-core na3d (`t10_na3d.cu`) | **3.84 s** | 5.06 GiB | 1.15 s (30%) | 77.2 dB |
+
+The tensor-core kernel on the hot call (1, 129, 96, 96, 4, 64), window 11³: 0.162 s (10.0 useful TFLOPS) against
+0.832 s for the fp32 kernel with casts. Its error against the eager na3d in fp32 is 2.2e-4 relative, the same as the
+fp32 kernel's once rounded to fp16 (2.1e-4). Building it for 3 CTAs per SM (168 registers, a small spill) ran at
+the same speed.
+
+**Attention, one card, 16 heads × 128** (fp16 q/k/v, error against fp64):
+
+| tokens | `gemm16` | memory-efficient SDPA | math SDPA |
+|---|---|---|---|
+| 3520 | 10.8 ms, 6.0e-3 | 6.0 ms, 2.8e-4 | 13.4 ms |
+| 14080 | 121.2 ms, 5.9e-3 | 93.7 ms, 2.8e-4 | |
+
+Flash and cuDNN SDPA have no sm_75 kernels. The node's `sdpa` mode passes fp32 q/k/v, which misses the tensor cores;
+`sdpa16` casts to fp16 first and runs in the same query chunks as `gemm16`, so `overlap_comm` works with it.
+
 ## MiniMax H3 (fp8_scaled DiT + 4-step turbo LoRA, 768×1344, 124 frames, 4 steps res_multistep)
 
 - **Tokens:** ~38400 per step.
