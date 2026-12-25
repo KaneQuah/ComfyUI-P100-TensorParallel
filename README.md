@@ -90,6 +90,7 @@ measurements, including a head-to-head with Raylight).
 | `P100GemmAttention` | Any model's unmasked attention as cuBLAS COMPUTE_16F GEMMs (used for LTX). |
 | `VAELoaderP100` | Loads a VAE with an explicit device and dtype. bf16 is the slowest choice on Pascal; on Turing fp16 is the fast one. |
 | `TextEncoderLayerSplit` | CLIP in, CLIP out. Each layer of a multi-card text encoder runs on the card holding its weights; `compute="fp16"` runs its linears with fp16 inputs and fp32 output; `keep_ram_copy` makes the move back to RAM for the sampler free and the reload a page-locked copy straight to each card; `trim_padding` encodes LTX prompts without their 1024-token padding. Gemma's share of an LTX-2.5 clip on two T10s: ~29 → ~12 s cold (load and both encodes), 1.5 s for a new prompt in a warm server. |
+| `SaveVideoFrameThreads` | ComfyUI's Save Video with the frames converted to uint8 once and libx264 frame threads: the same frames reach the encoder, ~1 s faster per 5 s clip on a 20-thread host. Other codecs and 10-bit output take Save Video's own path. |
 
 All nodes are opt-in: nothing changes unless a graph uses them.
 

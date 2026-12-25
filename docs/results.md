@@ -409,6 +409,7 @@ with an illegal memory access on the TP node's first forward.
 | *2026-12-25, second pass: host quiet (qwen-fast stopped), Gemma read from disk; the same graph* | 80.8–83.8 cold, 68.1–69.2 warm |
 | fused norm + rope for the audio ↔ video cross attentions | step sums −0.6 s |
 | `keep_cuda_cache` | **78.6–78.9** cold, **65.0–65.2** warm |
+| `SaveVideoFrameThreads` (save 1.96 → 1.0 s) | **77.9** cold, **64.2** warm |
 
 **Smaller levers.** A timing hook on ComfyUI's load, unload and conditioning calls (card-synchronized) accounted
 for the time outside the sampler steps and the decode. Four changes:
@@ -625,6 +626,15 @@ ComfyUI counts torch's cache as free memory, so its load decisions do not change
 without, 65.0–66.3 s with (four runs); `free_memory` 2.5 → 1.0 s and `load_models_gpu` 4.1 → 2.9 s per clip. Six
 clips with it on, no errors. Memory that other custom nodes allocate outside torch would find less free, hence an
 option.
+
+**`SaveVideoFrameThreads`** (in the example). Save Video took 1.96 s of every clip. Its encode loop converts
+each float frame to uint8, and the VAE's frames are channel-planar, so the conversion and PyAV's wrap of each frame
+copy strided memory (~1.3 s of the 2). PyAV also opens libx264 with slice threads only. The node converts all frames
+once to packed uint8, with the same truncation, so the encoder gets the same bytes, and opens H.264 with frame
+threads. Then it runs Save Video's own code. Bench on the clip's frames: 2.07 → 0.98 s, 45.64 vs 45.75 dB against
+the source frames. In the clip: 1.01 / 0.97 s; the same take's two encodes differ by 47.9 dB (encode only).
+Frame threads alone gave little (1.94 → 1.88 s): the conversion was the bottleneck once the encoder ran in the
+background.
 
 **The denoise stages run at the power cap**, both cards at 95–102 W and 97–99% busy through both stages. There,
 time follows energy, and a lever that only hides work behind other work gives its gain back as clock. A

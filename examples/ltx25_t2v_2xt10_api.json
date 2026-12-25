@@ -376,7 +376,7 @@
     }
   },
   "save": {
-    "class_type": "SaveVideo",
+    "class_type": "SaveVideoFrameThreads",
     "inputs": {
       "video": [
         "mk",

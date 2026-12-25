@@ -10,7 +10,7 @@ import sys
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 _MODULES = ("p100_na3d", "p100_h3_precision", "p100_h3_tp", "p100_ltx_tp", "p100_vae_parallel", "p100_vae_loader",
-            "p100_te_split")
+            "p100_te_split", "p100_save_video")
 
 
 def _load(name):
