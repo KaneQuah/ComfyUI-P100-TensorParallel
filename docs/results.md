@@ -410,6 +410,7 @@ with an illegal memory access on the TP node's first forward.
 | fused norm + rope for the audio ↔ video cross attentions | step sums −0.6 s |
 | `keep_cuda_cache` | **78.6–78.9** cold, **65.0–65.2** warm |
 | `SaveVideoFrameThreads` (save 1.96 → 1.0 s) | **77.9** cold, **64.2** warm |
+| VAE loaded during stage 1 (`VAELoaderP100`) | **75.8** cold, 64.2–65.1 warm (the VAE is cached when warm) |
 
 **Smaller levers.** A timing hook on ComfyUI's load, unload and conditioning calls (card-synchronized) accounted
 for the time outside the sampler steps and the decode. Four changes:
@@ -635,6 +636,12 @@ threads. Then it runs Save Video's own code. Bench on the clip's frames: 2.07 �
 the source frames. In the clip: 1.01 / 0.97 s; the same take's two encodes differ by 47.9 dB (encode only).
 Frame threads alone gave little (1.94 → 1.88 s): the conversion was the bottleneck once the encoder ran in the
 background.
+
+**VAE load during stage 1.** ComfyUI runs `VAELoaderP100` after the first sampler, and the load took 1.9 s with
+the cards idle. The node's `IS_CHANGED` (ComfyUI calls it for every node when a prompt starts) now records the
+request, and `LTXAVTensorParallel` starts the load in a thread once its shards are built; the node then joins it.
+Started at the sampler's start instead, the load slowed the shard build (stage 1 +0.6 s). Cold clip 77.9 → 75.8 s;
+the video's frame hashes match the clip before.
 
 **The denoise stages run at the power cap**, both cards at 95–102 W and 97–99% busy through both stages. There,
 time follows energy, and a lever that only hides work behind other work gives its gain back as clock. A

@@ -678,6 +678,9 @@ class LTXTensorParallel:
                for k in range(n)]
         self.shards = shards
         _LIVE.append(self)
+        vl = sys.modules.get("p100_vae_loader")
+        if vl is not None:   # VAE loads this prompt asked for (VAELoaderP100): the host is free from here
+            vl.start_requested()
         STATS["build_s"] = time.time() - t0
         STATS["room_s"] = room_s
         pf = STATS.pop("load", None)
@@ -1597,6 +1600,7 @@ class LTXAVTensorParallel:
         for i, blk in enumerate(dm.transformer_blocks):
             m.set_model_patch_replace(tp.patch(i, blk), "dit", "double_block", i)
         m.add_callback(comfy.patcher_extension.CallbacksMP.ON_CLEANUP, tp.on_cleanup)
+
         log.info("[p100_ltx_tp] devices=%s attention=%s linear16=%s reduce16=%s release=%s checks=%s skip_blocks=%s "
                  "ff_chunk_tokens=%d overlap_comm=%s int8=%s (sampler's model %.2f GiB)", devices, attention, linear16,
                  reduce16, release, checks, skip, ff_chunk_tokens, overlap_comm, "on" if tp.lin8 else "off",
