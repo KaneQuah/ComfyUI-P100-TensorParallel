@@ -411,6 +411,7 @@ with an illegal memory access on the TP node's first forward.
 | `keep_cuda_cache` | **78.6–78.9** cold, **65.0–65.2** warm |
 | `SaveVideoFrameThreads` (save 1.96 → 1.0 s) | **77.9** cold, **64.2** warm |
 | VAE loaded during stage 1 (`VAELoaderP100`) | **75.8** cold, 64.2–65.1 warm (the VAE is cached when warm) |
+| one-kernel Q8_0 → int8 build, no transposed copy in the 16F linear, one-kernel dequant for the audio linears | **75.8** cold, **63.2–64.1** warm (stage-1 steps 2.1 → 2.0 s cold) |
 
 **Smaller levers.** A timing hook on ComfyUI's load, unload and conditioning calls (card-synchronized) accounted
 for the time outside the sampler steps and the decode. Four changes:
@@ -642,6 +643,26 @@ the cards idle. The node's `IS_CHANGED` (ComfyUI calls it for every node when a 
 request, and `LTXAVTensorParallel` starts the load in a thread once its shards are built; the node then joins it.
 Started at the sampler's start instead, the load slowed the shard build (stage 1 +0.6 s). Cold clip 77.9 → 75.8 s;
 the video's frame hashes match the clip before.
+
+**Three exact kernels for leftover work** (each bit-identical; `tests/gpu_test_t10_requant.py`):
+
+- the shard build's Q8_0 → int8 requantization in one pass per row (`t10_requant.so`, its own library without
+  CUTLASS), with torch's arithmetic, including its reciprocal for scalar division. The build alone takes
+  3.8–3.9 s instead of 4.7–4.8; in the clip it now waits on the O_DIRECT read of 18.4 GiB (3.4–3.8 s). Reading
+  through the page cache instead is slower (7 s): the GGUF does not stay cached between clips.
+- the fp16 linear (`attn2.to_q`) hands cuBLAS its dequantized weight transposed instead of copying it: 1.72 → 1.47 ms
+  at 3520 rows, nothing visible in the clip.
+- the audio-token linears (126 rows, exact fp32) dequantized their weights through an fp16 multiply and a cast on
+  every call; one kernel now writes the fp32 weights. Kernel time per block 40.4 → 39.1 ms at stage 1; cold
+  stage-1 steps 2.1 → 2.0 s.
+
+**Cold loads still need free host memory.** ComfyUI's text-encoder loader copies Gemma from its mapping at
+~10 GB/s, so the process holds ~23 GB anonymous plus ~22 GB of mapped checkpoint for a moment. With the host's page
+cache full, that peak OOMs host-wide, even though tens of GB of cache could be dropped: reclaim does not keep up
+(traced: MemFree reaches 0 while 28 GB of inactive cache stays). Five cold clips in a row died this way until the
+cache was dropped first; a clip that dies before `TextEncoderLayerSplit` runs also leaves Gemma cached, which sets
+up the next one. The test script now drops its own cgroup's cache (`memory.reclaim`) before each clip. A real fix
+belongs in the loader (copy in pieces, dropping each piece's file pages).
 
 **The denoise stages run at the power cap**, both cards at 95–102 W and 97–99% busy through both stages. There,
 time follows energy, and a lever that only hides work behind other work gives its gain back as clock. A

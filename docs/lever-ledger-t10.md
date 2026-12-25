@@ -8,8 +8,8 @@ T10s").
 
 ## Where the clip stands (2026-12-25)
 
-After this pass: **75.8 s cold, 64.2–65.1 s warm** (from 80.8–83.8 / 68.1–69.2 on the same quiet host), and
-cold loads no longer OOM. Rows 25, 26, 27, 37 and 40 landed; the ranked remainder is at the end.
+After this pass: **75.8 s cold, 63.2–64.1 s warm** (from 80.8–83.8 / 68.1–69.2 on the same quiet host), and
+cold loads no longer OOM. Rows 25, 26, 27, 33, 34, 37, 40 and 45 landed; the ranked remainder is at the end.
 
 Baseline b1: **84.6 s cold, 70.3 s warm** (second clip in the same server, new prompt), busy SM clock 1155 MHz
 (cards ~1210 MHz in the cold clip's GPU stages). It reproduces the recorded 83.7 / 73.1 s. With Gemma dropped from
@@ -88,32 +88,35 @@ the 16F `attn2.to_q` 38, int8 attention and audio SDPA 30, fused t10 kernels 26,
 | 28 | denoise all-reduce | sequence-parallel residual: reduce-scatter fp16, norms on half the tokens, all-gather the int8 rows the next GEMM reads | ≤ 1 s: the all-reduces' exposed time is 22 ms/block stage 2, 9 ms stage 1 (skipping them: 150 → 128, 40 → 31 ms), and in the power-bound clip hiding or shrinking transfers barely moves the step (row 30) | not built | exact (the int8 rows are already quantized) | open, not worth it | large refactor of the TP block; fewer bytes on the link save little energy |
 | 29 | denoise all-reduce | int8 partials in the all-reduce (per-row scales) | ≤ 0.5 s, by the same bound as row 28 | not built | adds ~int8-activation-sized error at the residual | dropped | lossy and bounded small |
 | 30 | denoise all-reduce | copy-engine all-reduce (P2P swaps, no SMs) behind the GEMMs | ~0.3 s measured | peer copies on the source card's stream: 12.9 GB/s each way at once, a 110 MiB swap 8.9 ms vs NCCL 10.8 (the first bench issued them on the destination's stream and serialized them). Built (swap via `cudaMemcpyPeerAsync` + add, NCCL for small tensors; stage-1 passes overlapped in 128-row-aligned quarters): bit-identical; block 150 → 145.5 ms (stage 2), 41 → 37 ms (stage 1); clip steps 2.102 → 2.096 s (stage 1), 8.03 → 7.97 s (stage 2) | bit-identical | dropped | the clip is power-bound (see above); diff kept in scratch `ce_allreduce.diff` |
-| 31 | denoise attention | int8 attention kernel at ~1.7× its ceiling (27.5 vs ~16 ms/block) | ~1.5 s | | | open | comfy_kitchen's kernel; tuning it is kernel work |
-| 32 | denoise linears | SmoothQuant so `attn2.to_q` runs int8 | ~0.8 s: 16F GEMM 3.8 + cast 1.1 ms/block | | estimated ≤ 0.022 vs 0.164 plain int8 | open | needs per-block calibration scales from a clip |
-| 33 | denoise other | remaining ATen ops (casts, bias adds, cat) | ~1 s: ~8 ms/block stage 2 in ~1 ms pieces | | | open | diminishing: each ~0.15 s |
-| 34 | denoise linears | cache the 16F `attn2.to_q` weight in fp16 (no per-call Q8 dequant) | ~0.25 s | | bit-identical | open | 0.8 GB VRAM per card |
+| 31 | denoise attention | int8 attention kernel at ~1.7× its ceiling (27.5 vs ~16 ms/block) | ~1.5 s | not built | | not pursued | comfy_kitchen's kernel. In a stage at the power cap, a faster kernel doing the same MMA work at the same energy gains little; its K/V quantization repeats per query chunk, but that is ~0.3 ms per stage-2 block |
+| 32 | denoise linears | SmoothQuant so `attn2.to_q` runs int8 | ~1 s | not built | estimated ≤ 0.022 rel. error vs the 16F path's own 3.3e-3 | not pursued | fails the accuracy rule (judged against the replaced path's error) before any build |
+| 33 | denoise other | leftover ATen ops: the audio linears' per-call dequant (fp16 multiply + cast to fp32) | ~1 s | kernel time 40.4 → 39.1 ms/block (stage 1); cold stage-1 steps 2.1 → 2.0 s | bit-identical | adopted (b16f3c2) | the rest (attention-output transposes, query layout copies, ~0.2–0.5 ms each, ~3% of a stage-2 block) would need layout changes |
+| 34 | denoise linears | 16F `attn2.to_q`: read the weight transposed (no transposed copy); caching the fp16 weight instead | ~0.25 s | no-transpose 1.72 → 1.47 ms at 3520 rows, 0 at 14080; a cached weight 0.3–0.5 ms/call more | bit-identical | no-transpose adopted (eba0aa3); cache dropped | the cache costs 0.8 GB VRAM per card for ~0.15 s |
 | 35 | load | keep the int8 shards in pinned RAM between clips | ~4 s warm | | bit-identical | dropped | needs ~18 GB more pinned RAM next to Gemma's 24 GB |
 | 36 | load | start the shard read at the sampler's start, before the build can run | ~2–3 s (estimated) | lost: 82.9 / 67.1 s vs 78.6 / 65.1; build 4.0 → 4.5–4.8 s | exact | dropped (skill/early_read.diff) | the read is not what bounds the build (host slicing is), and reading ahead competes with ComfyUI's model loads |
 | 37 | VAE load | load the VAE in a thread during stage 1 (`VAELoaderP100`: IS_CHANGED records it, the TP node starts it after its build) | ~2 s cold | cold 77.9 → 75.8 s; VAE node 1.88 → 0 s | bit-identical (video framemd5) | adopted (7fa99c9) | started at the sampler's start it slowed the shard build (+0.6 s) |
 | 38 | VAE decode | finish the last tile's blend on the card | 0.3–1.1 s normally; 8 s with a busy CPU | | | open | tail after the last tile was 0.3–0.4 s in b1, 8 s during the DKMS build |
-| 39 | VAE attention | double-buffered swizzled shared memory, 2×2×4 warp tiles | ~7% of na3d ≈ 0.3 s | | identical math | open | |
+| 39 | VAE attention | double-buffered swizzled shared memory, 2×2×4 warp tiles | ~7% of na3d ≈ 0.3 s | not built | identical math | not pursued | the decode also runs at the cap (~1030 MHz): same MMA work, little to gain |
 | 40 | load | cold Gemma load: the tokenizer's 0.1 GiB view kept the 26 GB checkpoint mapped next to the 24.4 GiB weights; page-locking the copy then needed migration memory the fresh page cache did not give up | reliability (+ ~4 s when Gemma is still in page cache: clip loader 7.0 → 2.9 s) | before: 7 of 7 cold clips OOM with Gemma cached, 1 in 4 even with the file dropped first; after both fixes: all cold clips pass (b7, ne7, kc1) | exact | adopted (d97a65b, 739ae32) | the node copies the tokenizer's tensors and drops the file's page cache before pinning; trace: `pin_user_pages` → `migrate_longterm_unpinnable_folios` |
 | 41 | denoise all-reduce | finer overlap chunks (attention query chunks / FFN row chunks), stage 1 overlapped | ~1 s | NCCL: stage 1 40 → 39–40 ms, stage 2 151 → 152–158 ms; NCCL kernels slow the compute they overlap | exact (128-row-aligned chunks) | dropped | with copy engines: stage 1 39 → 37 ms in the bench, nothing in the clip (row 30) |
 | 42 | denoise all-reduce | NCCL settings: 1–2 channels, 128 threads, Simple protocol, 16 MiB buffers | | stage 2 150 → 151–154 ms (16 MiB buffers 213); `NCCL_P2P_USE_CUDA_MEMCPY=1` hung | exact | dropped | NCCL already uses 2 channels, P2P direct pointers |
 | 43 | load | build: copy block i+1's shards (side stream) while block i requantizes | ~1.4 s (int8 time per card) | warm build 4.0–4.3 → 3.7–4.1 s | bit-identical | dropped (skill/pipe_build.diff) | 0.3 s: the host's slicing, not the requantization, bounds the build |
 | 44 | load | keep the built int8 shards in host RAM between clips; later builds copy them back | ~3 s warm | restore 0.8 s page-locked / 1.5 s pageable vs build 4.1–4.4 s | bit-identical (9792 tensors) | dropped (skill/ram_shards.diff) | 17.6 GiB more RAM beside Gemma's 24.4 GiB copy: the clip OOMs at a 50 GB cap during decode. Worth it on a host with ~16 GB more RAM |
+| 45 | load | shard build: Q8_0 → int8 requantization in one kernel (`t10_requant.so`) | ~1.4 s per card of GPU time | build alone 4.7–4.8 → 3.8–3.9 s; in the clip 4.0/4.0–4.3 → 4.0/4.0 s (now bound by the O_DIRECT read, 3.4–3.8 s) | bit-identical (9792 tensors) | adopted (4979b36) | |
+| 46 | load | read the GGUF through the page cache (`LTX_TP_DIRECT=0`) so warm builds read RAM | ~2 s warm | reads 3.8 → 6.8–7.3 s; clip 80.1 / 69.1 s | exact | dropped | the 22 GB GGUF does not stay cached between clips (9.9 GiB left) |
+| 47 | load (reliability) | cold load with a full host page cache: ComfyUI copies Gemma at ~10 GB/s, reclaim lags, host-wide OOM | — | 5 cold clips in a row OOM'd until the cache was dropped first | — | open | a fix belongs in the loader (copy in pieces, dropping file pages); the test script drops its cgroup's cache first |
 
-## Ranked remainder (2026-12-25)
+## Ranked remainder (2026-12-25, after the last round)
 
-Only levers that remove work, or take time off the host, are likely to show in the clip (see "the denoise stages run
-at the power cap" above).
+Every row has been measured or ruled out. What is left:
 
-1. **#32 SmoothQuant `attn2.to_q`** and **#34 cached fp16 weight**: ~1 s, removes fp16 work in a power-bound stage;
-   needs per-channel scales from a clip and a change to the fused adaLN-quantize kernel.
-2. **#31 int8 attention kernel** (~1.7x its ceiling): ~1.5 s, but it is kernel work in someone else's kernel.
-3. **The shard build itself** (4.0–4.4 s every clip, bound by host-side slicing): #44 removes it given ~16 GB more
-   RAM; otherwise a faster slicer (fewer, larger copies per tensor) is the open idea.
-4. **#33 leftover ATen ops**, **#39 na3d tiles**: sub-second each.
+1. **#47, cold-load reliability**: not speed, but the one open problem. ComfyUI's Gemma load needs ~45 GB nearly
+   free for a moment; a wrapper around its loader that copies in pieces and drops each piece's file pages would
+   cap the peak near 24 GB.
+2. **#44, shards kept in RAM**: ~3 s per warm clip, exact and built (skill/ram_shards.diff), blocked only by host
+   RAM next to Gemma's 24.4 GiB copy.
+3. **The shard read** (3.4–3.8 s per clip from NVMe with O_DIRECT) is now the build's floor; only #44 removes it.
+4. **#31 / #39 kernels** and the last ATen copies (#33): work at the power cap, where faster kernels give little.
 
-Not worth it here: #28 sequence parallelism, #29 int8 all-reduce, #30 copy-engine all-reduce, #36 early read, #41–43
-(bounded by 22 ms of exposed all-reduce per stage-2 block, by the power cap, or by host slicing).
+Not worth it here: #28 sequence parallelism, #29 int8 all-reduce, #30 copy-engine all-reduce, #32 SmoothQuant
+(accuracy), #36 early read, #41–43, #46.
