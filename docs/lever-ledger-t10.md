@@ -8,8 +8,8 @@ T10s").
 
 ## Where the clip stands (2026-12-25)
 
-After this pass: **78.6–78.9 s cold, 65.0–65.2 s warm** (from 80.8–83.8 / 68.1–69.2 on the same quiet host), and
-cold loads no longer OOM. Rows 25, 26 and 40 landed; the ranked remainder is at the end.
+After this pass: **75.8 s cold, 64.2–65.1 s warm** (from 80.8–83.8 / 68.1–69.2 on the same quiet host), and
+cold loads no longer OOM. Rows 25, 26, 27, 37 and 40 landed; the ranked remainder is at the end.
 
 Baseline b1: **84.6 s cold, 70.3 s warm** (second clip in the same server, new prompt), busy SM clock 1155 MHz
 (cards ~1210 MHz in the cold clip's GPU stages). It reproduces the recorded 83.7 / 73.1 s. With Gemma dropped from
@@ -84,7 +84,7 @@ the 16F `attn2.to_q` 38, int8 attention and audio SDPA 30, fused t10 kernels 26,
 | 24 | VAE attention | `ex2.approx.f16x2`, 3 CTAs/SM | | no change | | dropped | |
 | 25 | denoise attention | fused norm + rope for the audio ↔ video cross attentions | ~1.5–2 s: ~8 ms/block stage 2 in torch ops | block 153.5 → 147 ms (stage 2), 42.5 → 40 ms (stage 1); clip old/new/old step sums s1 14.8/14.7/15.0, s2 21.9/21.6/22.4 s: ~0.6 s | error vs fp32 1.13e-2 / 1.10e-2, same as stock (fused vs stock 3e-5 / 1.3e-4) | adopted (3a59337) | `_attention_av`, `LTX_TP_AV_FUSED=0` off; `tests/gpu_test_av_fused.py` |
 | 26 | pipeline | keep torch's GPU cache through ComfyUI's `soft_empty_cache` (`keep_cuda_cache`) | ~2 s (2.2 cold / 2.5 warm in the timed calls) | warm 66.0/67.5/68.7 → 65.0–66.3 s (4 runs); `free_memory` 2.5 → 1.0 s, `load_models_gpu` 4.1 → 2.9 s | exact | adopted, opt-in (eb807a5; on in the example) | 31 calls skipped per two-clip run, no errors in 6 clips; other nodes' own cudaMalloc would see less free memory |
-| 27 | output | x264 frame threads + one vectorised uint8 conversion | ~1.2 s (1.8 → ~0.6 s offline) | offline only | frames identical; bitstream differs at the same CRF | open | SaveVideo is ComfyUI core: needs a node of ours |
+| 27 | output | convert the frames to packed uint8 once + libx264 frame threads (`SaveVideoFrameThreads`) | ~1.2 s | save 1.96 → 1.0 s; clip 78.6/65.1 → 77.9/64.2 s | same encoder input; 45.75 vs 45.64 dB vs source | adopted (6457fb6; in the example) | frame threads alone 1.94 → 1.88 s: the per-frame conversion of channel-planar float frames (~1.3 s) was the bottleneck |
 | 28 | denoise all-reduce | sequence-parallel residual: reduce-scatter fp16, norms on half the tokens, all-gather the int8 rows the next GEMM reads | ≤ 1 s: the all-reduces' exposed time is 22 ms/block stage 2, 9 ms stage 1 (skipping them: 150 → 128, 40 → 31 ms), and in the power-bound clip hiding or shrinking transfers barely moves the step (row 30) | not built | exact (the int8 rows are already quantized) | open, not worth it | large refactor of the TP block; fewer bytes on the link save little energy |
 | 29 | denoise all-reduce | int8 partials in the all-reduce (per-row scales) | ≤ 0.5 s, by the same bound as row 28 | not built | adds ~int8-activation-sized error at the residual | dropped | lossy and bounded small |
 | 30 | denoise all-reduce | copy-engine all-reduce (P2P swaps, no SMs) behind the GEMMs | ~0.3 s measured | peer copies on the source card's stream: 12.9 GB/s each way at once, a 110 MiB swap 8.9 ms vs NCCL 10.8 (the first bench issued them on the destination's stream and serialized them). Built (swap via `cudaMemcpyPeerAsync` + add, NCCL for small tensors; stage-1 passes overlapped in 128-row-aligned quarters): bit-identical; block 150 → 145.5 ms (stage 2), 41 → 37 ms (stage 1); clip steps 2.102 → 2.096 s (stage 1), 8.03 → 7.97 s (stage 2) | bit-identical | dropped | the clip is power-bound (see above); diff kept in scratch `ce_allreduce.diff` |
@@ -93,27 +93,27 @@ the 16F `attn2.to_q` 38, int8 attention and audio SDPA 30, fused t10 kernels 26,
 | 33 | denoise other | remaining ATen ops (casts, bias adds, cat) | ~1 s: ~8 ms/block stage 2 in ~1 ms pieces | | | open | diminishing: each ~0.15 s |
 | 34 | denoise linears | cache the 16F `attn2.to_q` weight in fp16 (no per-call Q8 dequant) | ~0.25 s | | bit-identical | open | 0.8 GB VRAM per card |
 | 35 | load | keep the int8 shards in pinned RAM between clips | ~4 s warm | | bit-identical | dropped | needs ~18 GB more pinned RAM next to Gemma's 24 GB |
-| 36 | load | start the shard read / build before the first block | ~2–3 s cold and warm | | bit-identical | open | the 18.4 GiB read (5.2 s) only starts at the first block, after Gemma is freed (0.7 s), the non-block model loads (2.5 s) and the conditions (0.8 s). The reader keeps 3 blocks ahead, so reading early means holding most of the model in RAM next to Gemma (row 40); building early means racing ComfyUI's VRAM accounting during its load |
-| 37 | VAE load | load the VAE in a thread during stage 1 | ~2 s cold | | bit-identical | open | VAELoaderP100 runs after stage 1 in graph order |
+| 36 | load | start the shard read at the sampler's start, before the build can run | ~2–3 s (estimated) | lost: 82.9 / 67.1 s vs 78.6 / 65.1; build 4.0 → 4.5–4.8 s | exact | dropped (skill/early_read.diff) | the read is not what bounds the build (host slicing is), and reading ahead competes with ComfyUI's model loads |
+| 37 | VAE load | load the VAE in a thread during stage 1 (`VAELoaderP100`: IS_CHANGED records it, the TP node starts it after its build) | ~2 s cold | cold 77.9 → 75.8 s; VAE node 1.88 → 0 s | bit-identical (video framemd5) | adopted (7fa99c9) | started at the sampler's start it slowed the shard build (+0.6 s) |
 | 38 | VAE decode | finish the last tile's blend on the card | 0.3–1.1 s normally; 8 s with a busy CPU | | | open | tail after the last tile was 0.3–0.4 s in b1, 8 s during the DKMS build |
 | 39 | VAE attention | double-buffered swizzled shared memory, 2×2×4 warp tiles | ~7% of na3d ≈ 0.3 s | | identical math | open | |
 | 40 | load | cold Gemma load: the tokenizer's 0.1 GiB view kept the 26 GB checkpoint mapped next to the 24.4 GiB weights; page-locking the copy then needed migration memory the fresh page cache did not give up | reliability (+ ~4 s when Gemma is still in page cache: clip loader 7.0 → 2.9 s) | before: 7 of 7 cold clips OOM with Gemma cached, 1 in 4 even with the file dropped first; after both fixes: all cold clips pass (b7, ne7, kc1) | exact | adopted (d97a65b, 739ae32) | the node copies the tokenizer's tensors and drops the file's page cache before pinning; trace: `pin_user_pages` → `migrate_longterm_unpinnable_folios` |
 | 41 | denoise all-reduce | finer overlap chunks (attention query chunks / FFN row chunks), stage 1 overlapped | ~1 s | NCCL: stage 1 40 → 39–40 ms, stage 2 151 → 152–158 ms; NCCL kernels slow the compute they overlap | exact (128-row-aligned chunks) | dropped | with copy engines: stage 1 39 → 37 ms in the bench, nothing in the clip (row 30) |
 | 42 | denoise all-reduce | NCCL settings: 1–2 channels, 128 threads, Simple protocol, 16 MiB buffers | | stage 2 150 → 151–154 ms (16 MiB buffers 213); `NCCL_P2P_USE_CUDA_MEMCPY=1` hung | exact | dropped | NCCL already uses 2 channels, P2P direct pointers |
+| 43 | load | build: copy block i+1's shards (side stream) while block i requantizes | ~1.4 s (int8 time per card) | warm build 4.0–4.3 → 3.7–4.1 s | bit-identical | dropped (skill/pipe_build.diff) | 0.3 s: the host's slicing, not the requantization, bounds the build |
+| 44 | load | keep the built int8 shards in host RAM between clips; later builds copy them back | ~3 s warm | restore 0.8 s page-locked / 1.5 s pageable vs build 4.1–4.4 s | bit-identical (9792 tensors) | dropped (skill/ram_shards.diff) | 17.6 GiB more RAM beside Gemma's 24.4 GiB copy: the clip OOMs at a 50 GB cap during decode. Worth it on a host with ~16 GB more RAM |
 
 ## Ranked remainder (2026-12-25)
 
 Only levers that remove work, or take time off the host, are likely to show in the clip (see "the denoise stages run
 at the power cap" above).
 
-1. **#36 shard read/build before the first block**: ~2–3 s cold and warm. Now that the cold load is ~27 GB lighter
-   (row 40), the RAM for reading ahead may be there. Needs a race-free start point after Gemma is freed.
-2. **#37 VAE load during stage 1**: ~2 s cold, host-side.
-3. **#27 mp4 encode**: ~1.2 s (x264 frame threads + one vectorised conversion); needs our own save node.
-4. **#32 SmoothQuant `attn2.to_q`** and **#34 cached fp16 weight**: ~1 s, removes fp16 work in a power-bound stage;
-   needs calibration scales from a clip.
-5. **#31 int8 attention kernel** (~1.7× its ceiling): ~1.5 s, but it is kernel work in someone else's kernel.
-6. **#33 leftover ATen ops**, **#39 na3d tiles**: sub-second each.
+1. **#32 SmoothQuant `attn2.to_q`** and **#34 cached fp16 weight**: ~1 s, removes fp16 work in a power-bound stage;
+   needs per-channel scales from a clip and a change to the fused adaLN-quantize kernel.
+2. **#31 int8 attention kernel** (~1.7x its ceiling): ~1.5 s, but it is kernel work in someone else's kernel.
+3. **The shard build itself** (4.0–4.4 s every clip, bound by host-side slicing): #44 removes it given ~16 GB more
+   RAM; otherwise a faster slicer (fewer, larger copies per tensor) is the open idea.
+4. **#33 leftover ATen ops**, **#39 na3d tiles**: sub-second each.
 
-Not worth it here: #28 sequence parallelism, #29 int8 all-reduce, #30 copy-engine all-reduce, #41–42 (bounded by
-22 ms of exposed all-reduce per stage-2 block and by the power cap).
+Not worth it here: #28 sequence parallelism, #29 int8 all-reduce, #30 copy-engine all-reduce, #36 early read, #41–43
+(bounded by 22 ms of exposed all-reduce per stage-2 block, by the power cap, or by host slicing).
