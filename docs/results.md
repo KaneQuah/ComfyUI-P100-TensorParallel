@@ -406,6 +406,9 @@ with an illegal memory access on the TP node's first forward.
 | prompt padding trimmed, text connectors cached and fp16, Gemma reloaded from page-locked RAM | 89.7 (hotter cards: 1102 MHz average against 1157) |
 | fused VAE decoder blocks (`fused_blocks`) | 86.6 (1108 MHz) |
 | int8 decoder GEMMs (`int8_gemms`) | **83.7** (1108 MHz; the decode is 1.2 s of the 2.9, the rest model-load time) |
+| *2026-12-25, second pass: host quiet (qwen-fast stopped), Gemma read from disk; the same graph* | 80.8–83.8 cold, 68.1–69.2 warm |
+| fused norm + rope for the audio ↔ video cross attentions | step sums −0.6 s |
+| `keep_cuda_cache` | **78.6–78.9** cold, **65.0–65.2** warm |
 
 **Smaller levers.** A timing hook on ComfyUI's load, unload and conditioning calls (card-synchronized) accounted
 for the time outside the sampler steps and the decode. Four changes:
@@ -601,8 +604,46 @@ old; whole-clip times drift with card temperature, so the step sums are the comp
 About 0.6 s of steps per clip, at a lower clock than either old run. `LTX_TP_AV_FUSED=0` turns it off;
 `tests/gpu_test_av_fused.py` checks it.
 
+**Cold loads, fixed.** Two causes, two commits in `TextEncoderLayerSplit`:
+
+- ComfyUI's Gemma tokenizer keeps its model data (0.1 GiB) as a view of the checkpoint's safetensors mapping, which
+  kept the whole 26 GB file mapped and resident next to the encoder's 24.4 GiB of weights. The node now copies the
+  tensors the tokenizer holds: RSS after the node 26.6 GB anonymous + 26.1 GB file → 27.7 GB.
+- That alone still lost one clip in four. Page-locking the 24.4 GiB copy (`keep_ram_copy`) is a long-term pin, and
+  the kernel migrates pages before pinning them. The migration needed free memory that the checkpoint's 26 GB of
+  freshly read page cache did not give up in time: the OOM trace runs through `pin_user_pages` →
+  `migrate_longterm_unpinnable_folios`. The node now drops that file's page cache before pinning. Later loads of
+  the encoder come from the kept copy anyway.
+
+Since then every cold clip has passed (b7, ne7, kc1). A cold clip with Gemma still in page cache (a restarted
+server) now loads it in 2.9 s instead of 7.0, for 75.6 s.
+
+**`keep_cuda_cache`** (`LTXAVTensorParallel`, on in the example). ComfyUI calls `soft_empty_cache` after every model
+load and unload (31 times in a two-clip run). Each call synchronizes and hands torch's cached blocks back to the
+driver, and the next allocations take them back. With the option, calls without `force` return at once.
+ComfyUI counts torch's cache as free memory, so its load decisions do not change. Warm clips: 66.0 / 67.5 / 68.7 s
+without, 65.0–66.3 s with (four runs); `free_memory` 2.5 → 1.0 s and `load_models_gpu` 4.1 → 2.9 s per clip. Six
+clips with it on, no errors. Memory that other custom nodes allocate outside torch would find less free, hence an
+option.
+
+**The denoise stages run at the power cap**, both cards at 95–102 W and 97–99% busy through both stages. There,
+time follows energy, and a lever that only hides work behind other work gives its gain back as clock. A
+copy-engine all-reduce was the test case. Two-card swaps through `cudaMemcpyPeerAsync` on each card's own stream
+move 12.9 GB/s each way at once, so a 110 MiB partial takes 8.9 ms against NCCL's 10.8, with no SMs. Results:
+
+- bit-identical outputs;
+- block 150 → 145.5 ms (stage 2) and 41 → 37 ms (stage 1, overlapped in 128-row-aligned quarters);
+- clip steps 2.102 → 2.096 s (stage 1) and 8.03 → 7.97 s (stage 2).
+
+Not kept. By the same bound (skipping the all-reduces altogether saves 22 ms of a 150 ms block), sequence
+parallelism and int8 all-reduces are not worth their size here. What does carry over is removing work (bytes
+moved, fp16 → int8, as the cross-attention change did) and host-side time.
+
 **Tried and lost.**
 
+- Copy-engine all-reduce, above.
+- NCCL settings (1–2 channels, 128 threads, Simple protocol, 16 MiB buffers): no gain; `NCCL_P2P_USE_CUDA_MEMCPY=1`
+  hung.
 - Finer overlap chunks. The overlap path all-reduces each query chunk of attention (9600 rows) and each 8192-row FFN
   chunk while the next one runs, and stage 1 (3520 rows) fits in one chunk, so it never overlaps. Smaller chunks:
   stage 1 40 → 39-40 ms, stage 2 151 → 152-158 ms. A NCCL kernel running next to the compute slows the compute
