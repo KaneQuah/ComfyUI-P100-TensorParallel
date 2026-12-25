@@ -812,13 +812,15 @@ class LTXTensorParallel:
         if self.lin8 and isinstance(sh, _I8) and (m_gate or m) >= MIN_M and x.is_cuda:
             return self._lin8(x, sh, bias, partial, out, m, k, f16)
         if self.lin16 and (m_gate or m) >= MIN_M and x.is_cuda:
-            wt = sh.w16().t().contiguous()
-            n = wt.shape[1]
+            w = sh.w16()   # [N, K] rows: cuBLAS reads it transposed (no transposed copy; the same result)
+            n = w.shape[0]
+            if not w.is_contiguous():
+                w = w.contiguous()
             x2 = x.reshape(m, k).half().contiguous()
             direct = out is not None and partial and self.reduce16 and out.dtype == torch.float16
             y = out.view(m, n) if direct else torch.empty(m, n, device=x.device, dtype=torch.float16)
-            self.P._gemm(0, 0, n, m, k, 1.0, wt.data_ptr(), n, 0, x2.data_ptr(), k, 0, y.data_ptr(), n, 0, 1)
-            del wt, x2
+            self.P._gemm(1, 0, n, m, k, 1.0, w.data_ptr(), k, 0, x2.data_ptr(), k, 0, y.data_ptr(), n, 0, 1)
+            del w, x2
             if not (partial and self.reduce16):
                 y = y.float()
                 if bias is not None:
