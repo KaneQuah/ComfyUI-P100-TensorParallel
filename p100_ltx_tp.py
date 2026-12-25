@@ -83,7 +83,8 @@ HOOK_MODE = os.environ.get("LTX_FP16_MODE_FILE")   # set by tools/ltx_fp16_hook.
 MIN_M = 256   # tools/ltx_fp16_hook.py MIN_M
 PREFETCH_BLOCKS = int(os.environ.get("LTX_TP_PREFETCH", "3"))   # build(): blocks read ahead of the builders (0: off)
 DIRECT_IO = os.environ.get("LTX_TP_DIRECT", "1") != "0"           # build(): read the blocks with O_DIRECT
-BUF_MODE = os.environ.get("LTX_TP_BUF", "pool")                   # build(): block buffers, see GGUFSource._buffer
+BUF_MODE = os.environ.get("LTX_TP_BUF", "pool")
+REQUANT_KERNEL = os.environ.get("LTX_TP_REQUANT", "1") != "0"   # build(): Q8_0 -> int8 in one kernel (t10_requant)                   # build(): block buffers, see GGUFSource._buffer
 ATTNS = ("attn1", "attn2", "audio_attn1", "audio_attn2", "audio_to_video_attn", "video_to_audio_attn")
 TABLES = ("scale_shift_table", "audio_scale_shift_table", "prompt_scale_shift_table",
           "audio_prompt_scale_shift_table", "scale_shift_table_a2v_ca_audio", "scale_shift_table_a2v_ca_video")
@@ -611,7 +612,8 @@ class LTXTensorParallel:
         for name in self.int8_names:
             v = d.get(name)
             if isinstance(v, (_Q8, _Dense)):
-                d[name] = _I8(*self.I8.quantize_weight(v.w16()))
+                r = self.I8.requant_q8(v.q, v.n, v.k) if isinstance(v, _Q8) and REQUANT_KERNEL else None
+                d[name] = _I8(*(r if r is not None else self.I8.quantize_weight(v.w16())))
 
     def build(self, threads=True, pinned=False):
         """Shards for every block on every card.  threads: one builder per card, so file reads, slicing and the

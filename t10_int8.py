@@ -80,6 +80,39 @@ def quantize_weight(w):
     return q.contiguous(), s.contiguous()
 
 
+_RQ = {"lib": None, "off": False}
+
+
+def _requant_lib():
+    """kernels/t10_int8/t10_requant.so (no CUTLASS; build.sh builds it), or None."""
+    if _RQ["lib"] is None and not _RQ["off"]:
+        with _LOCK:
+            if _RQ["lib"] is None and not _RQ["off"]:
+                try:
+                    lib = ctypes.CDLL(os.path.join(os.path.dirname(_SO), "t10_requant.so"))
+                    vp, i = ctypes.c_void_p, ctypes.c_int
+                    lib.t10_q8_requant.argtypes = [vp, i, i, vp, vp, vp]
+                    lib.t10_q8_requant.restype = i
+                    _RQ["lib"] = lib
+                except OSError:
+                    _RQ["off"] = True
+    return _RQ["lib"]
+
+
+def requant_q8(q8, n, k):
+    """Q8_0 rows (uint8 [n, k/32*34] on a card, rows contiguous) -> (int8 [n, k], fp32 [n]): the same bytes as
+    quantize_weight of their fp16 dequantization, in one kernel.  None when the kernel is not built."""
+    lib = _requant_lib()
+    if lib is None or k % 32 or not q8.is_contiguous() or q8.dtype != torch.uint8:
+        return None
+    q = torch.empty(n, k, device=q8.device, dtype=torch.int8)
+    s = torch.empty(n, device=q8.device, dtype=torch.float32)
+    r = lib.t10_q8_requant(q8.data_ptr(), n, k, q.data_ptr(), s.data_ptr(), _stream(q8.device))
+    if r:
+        raise RuntimeError(f"t10_q8_requant failed ({r})")
+    return q, s
+
+
 def _stream(dev):
     return ctypes.c_void_p(torch.cuda.current_stream(dev).cuda_stream)
 
