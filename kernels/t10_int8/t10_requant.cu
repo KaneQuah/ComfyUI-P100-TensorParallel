@@ -6,6 +6,7 @@
 //   q = clamp(rint(w / s), -127, 127)    IEEE division, round half to even (NaN -> 0, as torch's cast)
 // That path runs ~8 elementwise kernels over fp32 copies of each weight (1.4 s per card for the 48 blocks); this one
 // reads the Q8_0 bytes twice and writes the int8 once.
+// Also t10_q8_dequant: Q8_0 -> fp32 / fp16 weights in one pass (see dequant_kernel).
 // Build: build.sh (no CUTLASS).  Entry points return 0 or a nonzero error code.
 #include <cstdint>
 #include <cuda_fp16.h>
@@ -63,6 +64,22 @@ __global__ void requant_kernel(const uint8_t* __restrict__ q8, int nb, int8_t* _
   }
 }
 
+// Q8_0 -> fp32 (or fp16) weights in one pass: w = fp16(d * x), stored as fp32 (or fp16), the values of
+// _Q8.w16().float() (_Q8.w16()), which take a broadcast fp16 multiply plus a cast through an fp16 copy.  The
+// audio-token linears (126 rows on the exact fp32 path) dequantize their weights on every call.
+template <bool F32>
+__global__ void dequant_kernel(const uint8_t* __restrict__ q8, long long nblocks, void* __restrict__ out) {
+  const long long i = static_cast<long long>(blockIdx.x) * (NT / 32) + (threadIdx.x >> 5);   // a 32-weight block
+  if (i >= nblocks) return;
+  const int j = threadIdx.x & 31;
+  const uint8_t* blk = q8 + i * 34;
+  const __half w = __float2half_rn(blk_scale(blk) * static_cast<float>(static_cast<int8_t>(blk[2 + j])));
+  if (F32)
+    static_cast<float*>(out)[i * 32 + j] = __half2float(w);
+  else
+    static_cast<__half*>(out)[i * 32 + j] = w;
+}
+
 }  // namespace
 
 // q8: [n, k/32 * 34] bytes (rows contiguous); q: [n, k] int8; s: [n] fp32.
@@ -71,6 +88,21 @@ extern "C" int t10_q8_requant(const void* q8, int n, int k, void* q, float* s, v
   if (k % 32) return 3;
   requant_kernel<<<n, NT, 0, static_cast<cudaStream_t>(stream)>>>(static_cast<const uint8_t*>(q8), k / 32,
                                                                    static_cast<int8_t*>(q), s);
+  const cudaError_t e = cudaGetLastError();
+  return e == cudaSuccess ? 0 : static_cast<int>(e);
+}
+
+// q8: [n, k/32 * 34] bytes (rows contiguous); out: [n, k] fp32 (f32 != 0) or fp16.
+extern "C" int t10_q8_dequant(const void* q8, int n, int k, void* out, int f32, void* stream) {
+  if (n <= 0) return 0;
+  if (k % 32) return 3;
+  const long long nb = static_cast<long long>(n) * (k / 32);
+  const unsigned grid = static_cast<unsigned>((nb + NT / 32 - 1) / (NT / 32));
+  cudaStream_t st = static_cast<cudaStream_t>(stream);
+  if (f32)
+    dequant_kernel<true><<<grid, NT, 0, st>>>(static_cast<const uint8_t*>(q8), nb, out);
+  else
+    dequant_kernel<false><<<grid, NT, 0, st>>>(static_cast<const uint8_t*>(q8), nb, out);
   const cudaError_t e = cudaGetLastError();
   return e == cudaSuccess ? 0 : static_cast<int>(e);
 }

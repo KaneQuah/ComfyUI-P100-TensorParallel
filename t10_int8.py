@@ -93,6 +93,11 @@ def _requant_lib():
                     vp, i = ctypes.c_void_p, ctypes.c_int
                     lib.t10_q8_requant.argtypes = [vp, i, i, vp, vp, vp]
                     lib.t10_q8_requant.restype = i
+                    try:
+                        lib.t10_q8_dequant.argtypes = [vp, i, i, vp, i, vp]
+                        lib.t10_q8_dequant.restype = i
+                    except AttributeError:   # an older build
+                        pass
                     _RQ["lib"] = lib
                 except OSError:
                     _RQ["off"] = True
@@ -111,6 +116,20 @@ def requant_q8(q8, n, k):
     if r:
         raise RuntimeError(f"t10_q8_requant failed ({r})")
     return q, s
+
+
+def dequant_q8(q8, n, k, f32=True):
+    """Q8_0 rows (uint8 [n, k/32*34] on a card) -> fp32 (or fp16) [n, k] with the values of _Q8.w16().float()
+    (_Q8.w16()), in one kernel.  None when the kernel is not built."""
+    lib = _requant_lib()
+    if lib is None or not hasattr(lib, "t10_q8_dequant") or k % 32 or not q8.is_contiguous() \
+            or q8.dtype != torch.uint8 or not q8.is_cuda:
+        return None
+    out = torch.empty(n, k, device=q8.device, dtype=torch.float32 if f32 else torch.float16)
+    r = lib.t10_q8_dequant(q8.data_ptr(), n, k, out.data_ptr(), int(f32), _stream(q8.device))
+    if r:
+        raise RuntimeError(f"t10_q8_dequant failed ({r})")
+    return out
 
 
 def _stream(dev):

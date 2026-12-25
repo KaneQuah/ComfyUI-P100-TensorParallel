@@ -1,5 +1,6 @@
-"""t10_int8.requant_q8 (kernels/t10_int8/t10_requant.cu) against the torch path it replaces in the shard build:
-quantize_weight(fp16 dequantization of the Q8_0 rows).  The gate is bit equality, on random Q8_0 data with the edge
+"""t10_int8.requant_q8 and dequant_q8 (kernels/t10_int8/t10_requant.cu) against the torch paths they replace:
+quantize_weight(fp16 dequantization of the Q8_0 rows) in the shard build, and the fp16 / fp32 dequantization the
+audio-token linears run per call.  The gate is bit equality, on random Q8_0 data with the edge
 cases (an all-zero row, a row with one nonzero weight, tiny and huge block scales, the widest and narrowest rows the
 TP shards use) and, with GGUF, on every Q8_0 int8 linear of one block.
 
@@ -42,6 +43,14 @@ def check(q8, n, k, what):
     ok = torch.equal(got[0], want[0]) and torch.equal(got[1], want[1])
     bad = (got[0] != want[0]).sum().item()
     print(f"{'ok  ' if ok else 'FAIL'} {what}: [{n}, {k}] int8 differ {bad}, scales equal {torch.equal(got[1], want[1])}")
+    d, x = torch.split(q8.view(-1, 34), [2, 32], dim=1)
+    w16 = (d.view(torch.float16) * x.view(torch.int8)).view(n, k)
+    for f32, want_w in ((False, w16), (True, w16.float())):
+        got_w = I8.dequant_q8(q8, n, k, f32=f32)
+        same = got_w is not None and torch.equal(got_w, want_w)   # NaN never arises from finite Q8_0 bytes here
+        same = same or (got_w is not None and torch.equal(got_w.nan_to_num(), want_w.nan_to_num()))
+        print(f"{'ok  ' if same else 'FAIL'} {what}: dequant {'fp32' if f32 else 'fp16'} equal {same}")
+        ok &= same
     return ok
 
 

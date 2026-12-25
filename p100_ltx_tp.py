@@ -150,14 +150,26 @@ class _Q8:
 
     def w16(self):
         """fp16 [N, K], bit-identical to ComfyUI-GGUF's dequantize_blocks_Q8_0 (fp16 product)."""
+        if _DEQ[0] is not None:
+            w = _DEQ[0](self.q, self.n, self.k, f32=False)
+            if w is not None:
+                return w
         d, x = torch.split(self.q.view(-1, 34), [2, 32], dim=1)
         return (d.view(torch.float16) * x.view(torch.int8)).view(self.n, self.k)
 
     def w32(self):
+        if _DEQ[0] is not None:   # one kernel, the same values (t10_int8.dequant_q8)
+            w = _DEQ[0](self.q, self.n, self.k, f32=True)
+            if w is not None:
+                return w
         return self.w16().float()
 
     def nbytes(self):
         return self.q.numel()
+
+
+# t10_int8.dequant_q8 once a TP with CUDA devices is built (LTX_TP_DEQUANT=0: the torch ops)
+_DEQ = [None]
 
 
 class _I8:
@@ -554,6 +566,11 @@ class LTXTensorParallel:
                             ", ".join(bad), self.I8._ST["err"] or "not an sm_7x CUDA card")
                 self.int8_names, self.I8 = set(), None
         self.lin8 = bool(self.int8_names)
+        if self.devs[0].type == "cuda" and os.environ.get("LTX_TP_DEQUANT", "1") != "0" and _DEQ[0] is None:
+            try:
+                _DEQ[0] = _mod("t10_int8", "t10_int8.py").dequant_q8
+            except Exception:  # noqa: BLE001 - torch ops then
+                pass
         self._q8c = {}                # int8: the last two quantized inputs per card (q/k/v/gate share theirs)
         self._q8seed = []             # (x2, int8, scales) made with x2 by a fused adaLN, cached at the next sub-layer
         # fused elementwise kernels (t10_int8): adaLN + quantize, bias-gelu + quantize, head gate + quantize, q/k norm
