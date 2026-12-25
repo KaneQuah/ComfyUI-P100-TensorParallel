@@ -33,6 +33,7 @@ prompt's tokens instead of 1024.
 """
 import functools
 import gc
+import os
 import logging
 import weakref
 
@@ -241,9 +242,9 @@ def no_padding(clip):
     return old
 
 
-def release_file_views(obj, depth=0, seen=None):
+def release_file_views(obj, depth=0, seen=None, paths=None):
     """Copy the CPU tensors held in obj (a tokenizer: dicts, lists and comfy objects, a few levels down) and return
-    how many.  ComfyUI's Gemma tokenizer keeps its model data as a view of the checkpoint's safetensors mapping, and
+    how many; the files they were views of (ComfyUI's _comfy_source_path) are added to paths.  ComfyUI's Gemma tokenizer keeps its model data as a view of the checkpoint's safetensors mapping, and
     that one 0.1 GiB view keeps the whole 26 GB file mapped and resident after the weights were copied out of it.
     With the encoder's own 24 GB in RAM besides, a cold clip on a 64 GB host was killed by the OOM killer whenever the
     file was already in page cache: the kernel would not reclaim the mapped pages."""
@@ -255,17 +256,36 @@ def release_file_views(obj, depth=0, seen=None):
     if isinstance(obj, dict):
         for k, v in list(obj.items()):
             if isinstance(v, torch.Tensor) and v.device.type == "cpu":
+                path = getattr(v.untyped_storage(), "_comfy_source_path", None)
+                if path is not None and paths is not None:
+                    paths.add(path)
                 obj[k] = v.clone()
                 n += 1
             else:
-                n += release_file_views(v, depth + 1, seen)
+                n += release_file_views(v, depth + 1, seen, paths)
     elif isinstance(obj, (list, tuple)):
         for v in obj:
-            n += release_file_views(v, depth + 1, seen)
+            n += release_file_views(v, depth + 1, seen, paths)
     elif (hasattr(obj, "__dict__") and not isinstance(obj, (type, torch.nn.Module))
           and type(obj).__module__.startswith("comfy")):
-        n += release_file_views(obj.__dict__, depth + 1, seen)
+        n += release_file_views(obj.__dict__, depth + 1, seen, paths)
     return n
+
+
+def drop_page_cache(paths):
+    """Drop the clean page cache of these files (posix_fadvise DONTNEED; pages still mapped stay).  Page-locking a
+    large RAM copy (keep_ram_copy) makes the kernel migrate pages first, which needs free memory; with the 26 GB
+    checkpoint just read into page cache, that migration ran a 64 GB host out of memory.  Later loads of the encoder
+    come from the kept copy, not the file."""
+    for path in paths:
+        try:
+            fd = os.open(path, os.O_RDONLY)
+            try:
+                os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+            finally:
+                os.close(fd)
+        except (OSError, AttributeError):
+            pass
 
 
 class TextEncoderLayerSplit:
@@ -290,8 +310,13 @@ class TextEncoderLayerSplit:
     DESCRIPTION = __doc__
 
     def apply(self, clip, compute="fp16", keep_ram_copy=True, trim_padding=True):
-        if release_file_views(getattr(clip, "tokenizer", None)):
+        paths = set()
+        if release_file_views(getattr(clip, "tokenizer", None), paths=paths):
             gc.collect()      # the checkpoint's mapping goes with its last view
+        if keep_ram_copy:
+            drop_page_cache(paths)
+            log.info("[p100_te_split] dropped the page cache of %s", ", ".join(os.path.basename(p) for p in sorted(paths))
+                     or "no file (path unknown)")
         n = install(clip.cond_stage_model, compute == "fp16")
         kept, pinned = keep_ram(clip.cond_stage_model, clip.patcher) if keep_ram_copy else (0, 0)
         if trim_padding:
