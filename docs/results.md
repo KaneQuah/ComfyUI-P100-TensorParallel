@@ -567,6 +567,47 @@ of the gap is the link.
 Flash and cuDNN SDPA have no sm_75 kernels. The node's `sdpa` mode passes fp32 q/k/v, which misses the tensor cores;
 `sdpa16` casts to fp16 first and runs in the same query chunks as `gemm16`, so `overlap_comm` works with it.
 
+### Second pass on two T10s (2026-12-25)
+
+A second pass over the same clip, measured stage by stage against ceilings taken from these cards' own peaks at the
+100 W cap. The stage table, the peaks and one row per idea (adopted, dropped, open) are in
+[lever-ledger-t10.md](lever-ledger-t10.md).
+
+**Cold loads and page cache.** With Gemma's safetensors already in page cache, the cold load OOMed the host (a global
+OOM, raised while the driver page-locked memory): ComfyUI held the 24 GiB mapped file and `keep_ram_copy`'s 24 GiB
+page-locked copy at once, and the kernel did not reclaim the mapped pages. Read from disk (cache dropped first, as a
+fresh boot has it), the same clip passes. The runs below drop the file from page cache before each cold clip.
+Baseline that way: **80.0 s cold, 67.4 s warm**.
+
+**Where the time went.** A stage-2 block (one card, 161 ms of kernels): NCCL all-reduces 49 ms, int8 GEMMs 38,
+attention 30, fused kernels 26, other ATen ops 17. Skipping the large all-reduces (wrong output, timing only) takes
+the block from 150 to 128 ms (stage 2) and 40 to 31 ms (stage 1). That is the most any all-reduce lever can save:
+about 3 s of stage 2 and 3 s of stage 1.
+
+**Audio ↔ video cross attentions through the fused kernels.** The two cross attentions between the streams kept
+the torch path: q / k norm and rope as fp32 ops over the video side's 14080 rows, then a cast. They now take the
+path `attn1` / `attn2` use: q / k / v out of their linears as fp16 (bias in the int8 epilogue), one `norm_rope` pass
+each into SDPA's layout. SDPA itself stays fp16, as before. Error against an fp32 reference on captured stage-2 rows:
+1.13e-2 (a2v) and 1.10e-2 (v2a), the same as the stock path (fused against stock 2.7e-5 and 1.3e-4). Sub-layers:
+a2v 51.2 → 47.2 ms, v2a 37.8 → 34.0 ms. Block: 153 → 147 ms (stage 2), 42.5 → 40 ms (stage 1). In the clip (old, new,
+old; whole-clip times drift with card temperature, so the step sums are the comparison):
+
+| | stage 1 steps | stage 2 steps | clip cold / warm | busy SM clock |
+|---|---|---|---|---|
+| old | 14.8 s | 21.9 s | 80.8 / 68.1 s | 1248 MHz |
+| new | 14.7 s | 21.6 s | 82.7 / 70.1 s | 1141 MHz |
+| old | 15.0 s | 22.4 s | 83.6 / 72.1 s | 1204 MHz |
+
+About 0.6 s of steps per clip, at a lower clock than either old run. `LTX_TP_AV_FUSED=0` turns it off;
+`tests/gpu_test_av_fused.py` checks it.
+
+**Tried and lost.**
+
+- Finer overlap chunks. The overlap path all-reduces each query chunk of attention (9600 rows) and each 8192-row FFN
+  chunk while the next one runs, and stage 1 (3520 rows) fits in one chunk, so it never overlaps. Smaller chunks:
+  stage 1 40 → 39-40 ms, stage 2 151 → 152-158 ms. A NCCL kernel running next to the compute slows the compute
+  about as much as it hides.
+
 ## MiniMax H3 (fp8_scaled DiT + 4-step turbo LoRA, 768×1344, 124 frames, 4 steps res_multistep)
 
 - **Tokens:** ~38400 per step.

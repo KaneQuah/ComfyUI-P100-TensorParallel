@@ -426,6 +426,7 @@ _CKI8 = {}
 I8_ATTN = ("attn1", "attn2")   # attention="int8" covers the video self / text attentions (where the time is); the
 #                                audio ones and the audio<->video ones (<= 126 audio tokens on a side) stay sdpa16:
 #                                int8 there saved nothing and raised the audio stream's error 30x
+AV_ATTN = ("audio_to_video_attn", "video_to_audio_attn")
 
 
 def _int8_attention_ok(dev):
@@ -538,6 +539,8 @@ class LTXTensorParallel:
         # LTX_TP_FUSED=0 turns them off (A/B runs)
         self.fused = (self.lin8 and os.environ.get("LTX_TP_FUSED", "1") != "0"
                       and all(self.I8.fused_available(d) for d in self.devs))
+        # the audio <-> video cross attentions' q/k norm + rope through the same kernels (LTX_TP_AV_FUSED=0: torch ops)
+        self.av_fused = os.environ.get("LTX_TP_AV_FUSED", "1") != "0"
 
     # ---------- build / release ----------
     def _make_room(self):
@@ -973,6 +976,11 @@ class LTXTensorParallel:
                 and all(_rot_ok(p, xs[0].shape[1]) for p in q_pes)
                 and all(_rot_ok(p if p is not None else q, nk0) for p, q in zip(k_pes, q_pes))):
             return self._attention_i8(i, name, xs, ctxs, q_pes, k_pes, res)
+        if (self.fused and self.av_fused and self.attention in ("int8", "sdpa16") and name in AV_ATTN
+                and ctxs is not None and xs[0].shape[0] == 1 and xs[0].is_cuda and all(m is None for m in masks)
+                and all(p is not None and _rot_ok(p, xs[0].shape[1]) for p in q_pes)
+                and all(p is not None and _rot_ok(p, nk0) for p in k_pes)):
+            return self._attention_av(i, name, xs, ctxs, q_pes, k_pes, res)
         self._q8_reset()
         qs, ks, vs, ss = [], [], [], []
         for k in range(self.n):
@@ -1076,6 +1084,45 @@ class LTXTensorParallel:
                 o = torch.empty(s, hl, dh, device=q.device, dtype=torch.float16)
                 outs.append(o)
                 gens.append(_i8_chunks_pre(qf, kf.view(1, hl, nk, dh), _bhsd16(v, hl, dh), o, mq, dh ** -0.5))
+        qs = ks = vs = ss = None
+        return self._attn_out(i, name, xs, outs, gens, hl, dh, res)
+
+    def _attention_av(self, i, name, xs, ctxs, q_pes, k_pes, res):
+        """_attention for the audio <-> video cross attentions (SDPA in fp16 in every mode, see I8_ATTN) with the fused
+        kernels: q / k / v leave their linears as fp16 where those are int8 (bias in the epilogue), q_norm / k_norm and
+        the split-half rope take one pass each (t10_int8.norm_rope) straight into SDPA's [H, S, D] layout, v one copy.
+        The stock path does the norm and the rope as torch ops in fp32 over the video side's 14080 rows, then casts."""
+        heads, dh, eps = self.spec["attn"][name]
+        hl, w = heads // self.n, heads * dh // self.n
+        sd = self.shards[i]
+        self._q8_reset()
+        qs, ks, vs, ss = [], [], [], []
+        for k in range(self.n):
+            with self._dev(k):
+                q = self._lin(xs[k], sd[k][f"{name}.to_q"], sd[k][f"{name}.to_q.b"], f16=True).reshape(-1, w)
+                kk = self._lin(ctxs[k], sd[k][f"{name}.to_k"], sd[k][f"{name}.to_k.b"], f16=True).reshape(-1, w)
+                v = self._lin(ctxs[k], sd[k][f"{name}.to_v"], sd[k][f"{name}.to_v.b"], f16=True)
+                s2 = torch.empty(q.shape[0] + kk.shape[0], device=q.device, dtype=torch.float32)
+                self.I8.sumsq(q, s2[:q.shape[0]])
+                self.I8.sumsq(kk, s2[q.shape[0]:])
+                qs.append(q)
+                ks.append(kk)
+                vs.append(v)
+                ss.append(s2)
+        self._sync_comm(self.comm.all_reduce, ss)       # q_norm / k_norm span all heads
+        inner = heads * dh
+        outs, gens = [], []
+        for k in range(self.n):
+            with self._dev(k):
+                q, kk, v = qs[k], ks[k], vs[k]
+                s, nk = q.shape[0], kk.shape[0]
+                qf = self.I8.norm_rope([q], [ss[k][:s]], [sd[k][f"{name}.qn"]], q_pes[k][0], hl, dh, [s], inner,
+                                       eps)[0].view(hl, s, dh)
+                kf = self.I8.norm_rope([kk], [ss[k][s:]], [sd[k][f"{name}.kn"]], k_pes[k][0], hl, dh, [nk], inner,
+                                       eps)[0].view(hl, nk, dh)
+                o = torch.empty(s, hl, dh, device=q.device, dtype=torch.float16)
+                outs.append(o)
+                gens.append(_sdpa_chunks(qf, kf, _bhsd16(v, hl, dh)[0], o, min(self.P.GEMM_MQ, s), dh ** -0.5))
         qs = ks = vs = ss = None
         return self._attn_out(i, name, xs, outs, gens, hl, dh, res)
 
