@@ -38,7 +38,8 @@
       "overlap_comm": true,
       "int8": "on",
       "int8_skip": "attn2.to_q",
-      "connector16": true
+      "connector16": true,
+      "keep_cuda_cache": true
     }
   },
   "clip": {

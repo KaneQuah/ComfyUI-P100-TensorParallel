@@ -396,6 +396,27 @@ class NcclComm:
         nccl.broadcast(parts, root=0, streams=streams)
 
 
+_KEEP_CACHE = [False]   # keep_cuda_cache: ComfyUI's soft_empty_cache leaves torch's cached blocks alone
+
+
+def _install_keep_cache():
+    """Wrap comfy.model_management.soft_empty_cache once: while _KEEP_CACHE is set, calls without force return at
+    once.  ComfyUI calls it after every model unload and load (31 times in a two-clip run here); each call
+    synchronizes and hands torch's cached blocks back to the driver, which the next allocations then take back:
+    2.1-2.5 s per clip on two T10s.  ComfyUI counts torch's cached memory as free (get_free_memory), so its load
+    decisions do not change."""
+    orig = mm.soft_empty_cache
+    if getattr(orig, "_p100_keep_cache", False):
+        return
+
+    def soft_empty_cache(force=False):
+        if _KEEP_CACHE[0] and not force:
+            return
+        return orig(force)
+    soft_empty_cache._p100_keep_cache = True
+    mm.soft_empty_cache = soft_empty_cache
+
+
 OVERLAP_ROWS = 8192   # overlap_comm: FFN row chunk when ff_chunk_tokens is 0
 
 
@@ -765,7 +786,7 @@ class LTXTensorParallel:
         self.lin16 = self._hook_mode()
         now = time.time()
         if self._t_fwd is not None:
-            log.info("[p100_ltx_tp] forward %d: %.1f s (%d video tokens)", STATS["forwards"], now - self._t_fwd,
+            log.info("[p100_ltx_tp] forward %d: %.3f s (%d video tokens)", STATS["forwards"], now - self._t_fwd,
                      vx0.shape[1])
         self._t_fwd = now
         STATS["forwards"] += 1
@@ -1528,6 +1549,10 @@ class LTXAVTensorParallel:
             # start, ~4 TFLOP per prompt) take fp16 inputs and return fp32, instead of ComfyUI's fp32 compute on
             # cards without bf16 (Turing: tensor cores, ~5x faster GEMMs).  Their results are cached either way.
             "connector16": ("BOOLEAN", {"default": False}),
+            # True: ComfyUI's soft_empty_cache (after every model load / unload) keeps torch's cached GPU blocks
+            # instead of returning them to the driver: ~2 s per clip on two T10s.  For the whole ComfyUI process
+            # once set; memory allocated outside torch (other custom nodes' own cudaMalloc) may then find less free.
+            "keep_cuda_cache": ("BOOLEAN", {"default": False}),
         }}
 
     RETURN_TYPES = ("MODEL",)
@@ -1536,7 +1561,11 @@ class LTXAVTensorParallel:
     DESCRIPTION = "LTX-2.5 AV DiT split over several GPUs by heads/ffn (tensor parallel, NCCL all-reduce)."
 
     def apply(self, model, unet_name, devices, attention, linear16, reduce16, release, check_blocks, skip_blocks=True,
-              ff_chunk_tokens=0, overlap_comm=False, int8="off", int8_skip=I8_SKIP_DEFAULT, connector16=False):
+              ff_chunk_tokens=0, overlap_comm=False, int8="off", int8_skip=I8_SKIP_DEFAULT, connector16=False,
+              keep_cuda_cache=False):
+        if keep_cuda_cache:
+            _install_keep_cache()
+        _KEEP_CACHE[0] = bool(keep_cuda_cache)
         dm = model.get_model_object("diffusion_model")
         if not isinstance(dm, ltxav.LTXAVModel):
             raise ValueError("LTXAVTensorParallel needs an LTX-2.x audio-video model")
