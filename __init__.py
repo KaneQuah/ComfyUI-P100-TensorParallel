@@ -33,4 +33,8 @@ for _name in _MODULES:
     NODE_CLASS_MAPPINGS.update(getattr(_m, "NODE_CLASS_MAPPINGS", {}))
     NODE_DISPLAY_NAME_MAPPINGS.update(getattr(_m, "NODE_DISPLAY_NAME_MAPPINGS", {}))
 
+if os.environ.get("P100TP_TIMERS") == "1":   # per-node and per-phase timing for bench/clip_bench.py
+    _spec = importlib.util.spec_from_file_location("p100tp_comfy_timers", os.path.join(_HERE, "bench", "comfy_timers.py"))
+    _spec.loader.exec_module(importlib.util.module_from_spec(_spec))
+
 __all__ = ["NODE_CLASS_MAPPINGS", "NODE_DISPLAY_NAME_MAPPINGS"]

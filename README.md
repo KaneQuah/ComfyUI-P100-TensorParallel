@@ -216,6 +216,7 @@ canvas.
   - Gemma gets 11 GB on each card (14.6 GiB cards).
   - `int8=on`, `attention="int8"`, fp16 VAE on `cuda:1`.
   - Longer clips were not tried on T10s.
+  - To time it on your cards and compare stage by stage: [docs/reproduce-t10.md](docs/reproduce-t10.md).
 
 Replace the image, prompt and model file names with yours. Notes:
 
@@ -289,6 +290,10 @@ GPU tests need the real weights, plus a video for the decode tests. Each script'
 
 Benchmarks: `bench/bench_comm.py` (P2P correctness and bandwidth, NCCL all-reduce) and `bench/bench_attn.py`
 (16F GEMM attention and linears against SDPA on one card).
+
+Clip timing: `bench/clip_bench.py` starts a fresh ComfyUI, times a graph cold and warm, and prints each clip's
+stages with every card's busy clock (`bench/comfy_timers.py` hooks, on with `P100TP_TIMERS=1`;
+`bench/clip_breakdown.py` reads the log). Steps and our numbers: [docs/reproduce-t10.md](docs/reproduce-t10.md).
 
 ## Limitations
 
